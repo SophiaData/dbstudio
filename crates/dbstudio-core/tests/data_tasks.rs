@@ -78,6 +78,31 @@ fn preview_counts_errors_beyond_the_retained_error_limit_and_rejects_invalid_utf
 }
 
 #[test]
+fn single_column_unquoted_empty_is_null_and_preview_matches_import() {
+    let fixture = Fixture::new();
+    fixture.sql("CREATE TABLE single_column (value TEXT)");
+    let source = fixture.file("single-column.csv", "value\n\n\"\"\n");
+
+    let preview = fixture.app.call("previewImport",vec![json!({
+        "sourcePath":source,"delimiter":",","nullText":"","hasHeader":true
+    })]).unwrap();
+    assert_eq!(preview["errorCount"], 0);
+    assert_eq!(preview["totalRows"], 2);
+    assert_eq!(preview["sampleRows"][0]["values"][0]["kind"], "null");
+    assert_eq!(preview["sampleRows"][0]["values"][0]["quoted"], false);
+    assert_eq!(preview["sampleRows"][1]["values"][0]["kind"], "text");
+    assert_eq!(preview["sampleRows"][1]["values"][0]["text"], "");
+    assert_eq!(preview["sampleRows"][1]["values"][0]["quoted"], true);
+
+    let result = fixture.import(&source, "single_column", &["value"], 1);
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["rowsImported"], 2);
+    let rows = fixture.query("SELECT value FROM single_column ORDER BY rowid")["rows"].clone();
+    assert_eq!(rows[0]["cells"][0]["kind"], "null");
+    assert_eq!(rows[1]["cells"][0]["text"], "");
+}
+
+#[test]
 fn csv_import_is_native_atomic_paged_and_supports_generated_and_identity_columns() {
     let fixture = Fixture::new();
     fixture.sql("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL, note TEXT, folded TEXT GENERATED ALWAYS AS (upper(label)) STORED)");
@@ -206,7 +231,8 @@ fn export_rejects_truncated_values_instead_of_silently_writing_previews() {
     assert_eq!(result["status"],"failed");
     assert_eq!(result["code"],"truncated-cell");
     assert!(!fixture.dir.join("truncated.json").exists());
-    assert!(result["partialPath"].as_str().map(|p| PathBuf::from(p).is_file()).unwrap_or(false));
+    assert_eq!(result["partialCleanup"], "removed");
+    assert!(result["partialPath"].is_null());
 }
 
 #[test]

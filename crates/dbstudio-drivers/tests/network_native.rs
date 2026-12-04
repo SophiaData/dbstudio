@@ -52,9 +52,12 @@ fn truncated_grid_values_cannot_be_written_back(){
 }
 #[test]
 fn tls_modes_are_explicit_and_ssh_requires_pin_before_network(){
-    let pg=config("postgresql",json!({}));assert!(matches!(tls::mode(&pg,true).unwrap(),tls::TlsMode::Prefer));
+    let pg=config("postgresql",json!({}));assert!(matches!(tls::mode(&pg,true).unwrap(),tls::TlsMode::Require));
     let my=config("mysql",json!({}));assert!(matches!(tls::mode(&my,false).unwrap(),tls::TlsMode::Disable));
+    let prefer=tls::mode(&config("postgresql",json!({"sslmode":"prefer"})),true).unwrap_err();
+    assert_eq!(prefer.code,"unsupported");assert!(prefer.message.contains("明文"));
     assert!(tls::mode(&config("postgresql",json!({"sslmode":"allow"})),true).is_err());
+    assert!(tls::connector(&config("postgresql",json!({})),tls::TlsMode::VerifyFull).is_err());
     let ssh=config("postgresql",json!({"sshHost":"synthetic.invalid"}));
     let error=tunnel::open(&ssh,&SecretMap::new(),"db.fixture.invalid",5432).err().unwrap();
     assert_eq!(error.code,"ssh_host_key_required");assert!(!error.message.contains("synthetic.invalid"));

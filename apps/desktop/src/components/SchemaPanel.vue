@@ -29,6 +29,14 @@ onMounted(load)
       <p v-if="busy" class="muted">正在按需读取结构…</p><p v-if="error" class="inline-error" role="alert">{{ error }}</p>
       <template v-if="description">
         <p class="muted">{{ description.columns.length }} 列 · {{ description.hasUniqueKey ? '具备唯一行标识' : '没有可靠唯一键，数据只读' }}</p>
+        <div v-if="description.metadataStatus === 'incomplete'" class="warning" role="alert">
+          <strong>结构元数据不完整，已禁止编辑。</strong>
+          <span v-if="description.metadataErrors?.missingSections?.length">缺少：{{ description.metadataErrors.missingSections.join('、') }}。</span>
+          <span v-if="description.metadataErrors?.failures?.length">
+            读取失败：{{ description.metadataErrors.failures.map((failure) => `${failure.section}（${failure.code}）：${failure.message}`).join('；') }}。
+          </span>
+          <span v-if="!description.metadataErrors?.missingSections?.length && !description.metadataErrors?.failures?.length">请刷新结构后重试。</span>
+        </div>
         <h3>列</h3><div class="preview-scroll"><table class="data-table"><thead><tr><th>列名</th><th>类型</th><th>可空</th><th>主键序号</th><th>默认值</th><th>生成方式</th></tr></thead><tbody><tr v-for="column in description.columns" :key="column.name"><td>{{ column.name }}</td><td>{{ column.typeName }}</td><td>{{ column.nullable ? '是' : '否' }}</td><td>{{ column.primaryKeyOrdinal ?? '—' }}</td><td>{{ column.defaultValue ?? '—' }}</td><td>{{ column.generated ?? column.identity ?? (column.hidden ? '隐藏列' : '—') }}</td></tr></tbody></table></div>
         <h3>外键</h3><p v-if="!description.foreignKeys?.length" class="muted">{{ emptyMessage(description.foreignKeys) }}</p><div v-else class="preview-scroll"><table class="data-table"><thead><tr><th>约束</th><th>本表列</th><th>引用表</th><th>引用列</th><th>更新 / 删除</th></tr></thead><tbody><tr v-for="(key, index) in description.foreignKeys" :key="index"><td>{{ key.name ?? '未命名' }}</td><td>{{ key.columns.join(', ') }}</td><td>{{ key.referencedSchema ? `${key.referencedSchema}.` : '' }}{{ key.referencedTable }}</td><td>{{ key.referencedColumns.join(', ') }}</td><td>{{ key.onUpdate ?? '—' }} / {{ key.onDelete ?? '—' }}</td></tr></tbody></table></div>
         <h3>索引</h3><p v-if="!description.indexes?.length" class="muted">{{ emptyMessage(description.indexes) }}</p><div v-else class="preview-scroll"><table class="data-table"><thead><tr><th>名称</th><th>列或表达式</th><th>唯一</th><th>筛选</th></tr></thead><tbody><tr v-for="index in description.indexes" :key="index.name"><td>{{ index.name }}</td><td>{{ index.expression ?? index.columns.join(', ') }}</td><td>{{ index.unique ? '是' : '否' }}</td><td>{{ index.predicate ?? '—' }}</td></tr></tbody></table></div>

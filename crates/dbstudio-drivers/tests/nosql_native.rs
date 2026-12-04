@@ -50,7 +50,7 @@ fn config(dialect: &str, options: Value) -> ConnectionConfig {
     ConnectionConfig { dialect_id: dialect.into(), name: "synthetic".into(), options: options.as_object().unwrap().clone() }
 }
 fn resp_bulk(value: &str) -> String { format!("${}\r\n{}\r\n", value.len(), value) }
-fn read_resp(reader: &mut BufReader<TcpStream>) -> std::io::Result<Vec<String>> {
+fn read_resp(reader: &mut BufReader<TcpStream>) -> std::io::Result<Vec<Vec<u8>>> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
     if line.is_empty() { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
@@ -62,11 +62,17 @@ fn read_resp(reader: &mut BufReader<TcpStream>) -> std::io::Result<Vec<String>> 
         let len: usize = line.trim().strip_prefix('$').unwrap().parse().unwrap();
         let mut data = vec![0; len + 2];
         reader.read_exact(&mut data)?;
-        values.push(String::from_utf8(data[..len].to_vec()).unwrap());
+        values.push(data[..len].to_vec());
     }
     Ok(values)
 }
-fn redis_fixture(keys: Vec<String>, commands: Arc<Mutex<Vec<String>>>, scans: Option<Arc<Mutex<Vec<Vec<String>>>>>) -> Fixture {
+fn resp_bulk_bytes(value: &[u8]) -> Vec<u8> {
+    let mut out = format!("${}\r\n", value.len()).into_bytes();
+    out.extend_from_slice(value);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+fn redis_fixture(keys: Vec<Vec<u8>>, commands: Arc<Mutex<Vec<String>>>, scans: Option<Arc<Mutex<Vec<Vec<String>>>>>) -> Fixture {
     Fixture::start(move |stream, stop| {
         let mut reader = BufReader::new(stream);
         while !stop.load(Ordering::SeqCst) {
@@ -75,21 +81,25 @@ fn redis_fixture(keys: Vec<String>, commands: Arc<Mutex<Vec<String>>>, scans: Op
                 Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
                 Err(_) => break,
             };
-            let command = args[0].to_uppercase();
+            let command = String::from_utf8_lossy(&args[0]).to_uppercase();
             commands.lock().unwrap().push(command.clone());
             if command == "SCAN" {
-                if let Some(scans) = &scans { scans.lock().unwrap().push(args.clone()); }
+                if let Some(scans) = &scans { scans.lock().unwrap().push(args.iter().map(|arg| String::from_utf8_lossy(arg).into_owned()).collect()); }
             }
-            let reply = match command.as_str() {
-                "AUTH" | "CLIENT" | "SELECT" => "+OK\r\n".into(),
-                "PING" => "+PONG\r\n".into(),
-                "INFO" => resp_bulk("# Keyspace\r\ndb2:keys=2,expires=1,avg_ttl=0\r\n"),
-                "SCAN" => format!("*2\r\n{}*{}\r\n{}", resp_bulk("0"), keys.len(), keys.iter().map(|key| resp_bulk(key)).collect::<String>()),
-                "TYPE" => "+string\r\n".into(),
-                "PTTL" => ":1501\r\n".into(),
-                _ => "-ERR disallowed command\r\n".into(),
+            let reply: Vec<u8> = match command.as_str() {
+                "AUTH" | "CLIENT" | "SELECT" => b"+OK\r\n".to_vec(),
+                "PING" => b"+PONG\r\n".to_vec(),
+                "INFO" => resp_bulk("# Keyspace\r\ndb2:keys=2,expires=1,avg_ttl=0\r\n").into_bytes(),
+                "SCAN" => {
+                    let mut result = format!("*2\r\n{}*{}\r\n", resp_bulk("0"), keys.len()).into_bytes();
+                    for key in &keys { result.extend_from_slice(&resp_bulk_bytes(key)); }
+                    result
+                },
+                "TYPE" => b"+string\r\n".to_vec(),
+                "PTTL" => b":1501\r\n".to_vec(),
+                _ => b"-ERR disallowed command\r\n".to_vec(),
             };
-            if reader.get_mut().write_all(reply.as_bytes()).is_err() { break; }
+            if reader.get_mut().write_all(&reply).is_err() { break; }
         }
     })
 }
@@ -97,7 +107,7 @@ fn redis_fixture(keys: Vec<String>, commands: Arc<Mutex<Vec<String>>>, scans: Op
 #[test]
 fn redis_native_browses_raw_ids_and_never_reads_values_or_runs_commands() {
     let commands = Arc::new(Mutex::new(Vec::new()));
-    let fixture = redis_fixture(vec!["alpha".into(), "key:beta".into()], commands.clone(), None);
+    let fixture = redis_fixture(vec![b"alpha".to_vec(), b"key:beta".to_vec()], commands.clone(), None);
     let mut driver = redis::connect(&config("redis", json!({"host":"127.0.0.1","port":fixture.port})), &SecretMap::new()).unwrap();
     assert_eq!(driver.capabilities()["supportsInlineEdit"], false);
     assert_eq!(driver.capabilities()["supportsCancel"], false);
@@ -105,9 +115,10 @@ fn redis_native_browses_raw_ids_and_never_reads_values_or_runs_commands() {
     assert_eq!(root[0]["id"], "db:0");
     assert_eq!(root[1]["meta"]["keys"], 2);
     let keys = driver.call("listChildren", vec![json!("db:2")]).unwrap();
-    assert_eq!(keys[1]["id"], "key:2:key:beta");
+    assert_eq!(keys[1]["id"], "key:2:a2V5OmJldGE");
     assert_eq!(keys[0]["meta"]["ttl"], "2 秒");
-    assert_eq!(driver.call("listChildren", vec![json!("key:2:key:beta")]).unwrap(), json!([]));
+    assert_eq!(driver.call("listChildren", vec![json!("key:2:a2V5OmJldGE")]).unwrap(), json!([]));
+    assert_eq!(driver.call("listChildren", vec![json!("key:2:key:beta")]).unwrap_err().code, "invalid-argument");
     let before = commands.lock().unwrap().len();
     for method in ["runQuery", "executeStatement", "applyEdits", "insertRow", "deleteRows", "createTable", "commitTransaction"] {
         assert_eq!(driver.call(method, vec![json!("SET forbidden 1")]).unwrap_err().code, "unsupported");
@@ -119,8 +130,30 @@ fn redis_native_browses_raw_ids_and_never_reads_values_or_runs_commands() {
 }
 
 #[test]
-fn redis_native_caps_key_browsing_and_reports_truncation() {
-    let fixture = redis_fixture((0..601).map(|i| format!("key-{i:04}")).collect(), Arc::new(Mutex::new(Vec::new())), None);
+fn redis_native_key_identity_is_opaque_and_collision_free_for_binary_names() {
+    let keys = vec![
+        vec![0xff],
+        b"a\xff".to_vec(),
+        vec![0],
+        Vec::new(),
+        b"a:b".to_vec(),
+        b"a\\b".to_vec(),
+    ];
+    let fixture = redis_fixture(keys, Arc::new(Mutex::new(Vec::new())), None);
+    let mut driver = redis::connect(&config("redis", json!({"host":"127.0.0.1","port":fixture.port})), &SecretMap::new()).unwrap();
+    let nodes = driver.call("listChildren", vec![json!("db:0")]).unwrap();
+    let ids: Vec<&str> = nodes.as_array().unwrap().iter().map(|node| node["id"].as_str().unwrap()).collect();
+    let names: Vec<&str> = nodes.as_array().unwrap().iter().map(|node| node["name"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["key:0:", "key:0:YQBi", "key:0:YQG_", "key:0:YVxi", "key:0:AA", "key:0:_w"]);
+    assert_eq!(names, vec!["", "a:b", "a\\b", "a\\xff", "\\x00", "\\xff"]);
+    assert_eq!(ids.len(), ids.iter().collect::<std::collections::BTreeSet<_>>().len());
+    assert_eq!(driver.call("listChildren", vec![json!("key:0:YVxi")]).unwrap(), json!([]));
+    assert_eq!(driver.call("listChildren", vec![json!("key:0:a:b")]).unwrap_err().code, "invalid-argument");
+    driver.disconnect().unwrap();
+}
+
+
+    let fixture = redis_fixture((0..601).map(|i| format!("key-{i:04}").into_bytes()).collect(), Arc::new(Mutex::new(Vec::new())), None);
     let mut driver = redis::connect(&config("redis", json!({"host":"localhost","port":fixture.port})), &SecretMap::new()).unwrap();
     let nodes = driver.call("listChildren", vec![json!("db:0")]).unwrap();
     assert_eq!(nodes.as_array().unwrap().len(), redis::MAX_KEYS + 1);

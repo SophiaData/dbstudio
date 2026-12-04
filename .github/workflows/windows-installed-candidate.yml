@@ -14,6 +14,17 @@ on:
         default: '1'
         type: string
   workflow_call:
+    inputs:
+      candidate_run_id:
+        description: 'Reuse a saved candidate from a completed workflow run'
+        required: false
+        type: string
+        default: ''
+      candidate_run_attempt:
+        description: 'Source run attempt when reusing a candidate'
+        required: false
+        type: string
+        default: '1'
 
 permissions:
   contents: read
@@ -159,10 +170,65 @@ jobs:
             candidate-acceptance.json
             candidate-window.png
           if-no-files-found: warn
-      - uses: actions/upload-artifact@v4
+      - name: Require a machine-readable passed acceptance report
+        id: acceptance-gate
+        if: success()
+        shell: pwsh
+        run: |
+          @'
+          import assert from 'node:assert/strict'
+          import { readFile } from 'node:fs/promises'
+          import { verifyCandidate } from './scripts/native-release-gate.mjs'
+
+          const parse = (text, label) => {
+            const value = JSON.parse(text)
+            assert.ok(value && typeof value === 'object' && !Array.isArray(value), `${label} must be an object`)
+            return value
+          }
+          const { version } = parse(await readFile('package.json', 'utf8'), 'package.json')
+          const identity = {
+            version,
+            sha: process.env.DBSTUDIO_CANDIDATE_SHA || process.env.GITHUB_SHA,
+            runId: process.env.DBSTUDIO_CANDIDATE_RUN_ID || process.env.GITHUB_RUN_ID,
+            runAttempt: process.env.DBSTUDIO_CANDIDATE_RUN_ATTEMPT || process.env.GITHUB_RUN_ATTEMPT
+          }
+          const manifest = await verifyCandidate('native-candidates/win-x64', 'win-x64', identity)
+          const report = parse(await readFile('candidate-acceptance.json', 'utf8'), 'candidate-acceptance.json')
+          assert.equal(report.schemaVersion, 2)
+          assert.equal(report.status, 'passed')
+          for (const key of ['sha', 'version', 'runId', 'runAttempt']) {
+            assert.equal(report.candidateIdentity?.[key], manifest[key], `Acceptance ${key} mismatch`)
+          }
+          assert.equal(report.acceptanceRun?.sha, process.env.GITHUB_SHA)
+          assert.equal(report.acceptanceRun?.runId, process.env.GITHUB_RUN_ID)
+          assert.equal(report.acceptanceRun?.runAttempt, process.env.GITHUB_RUN_ATTEMPT)
+          const requiredChecks = [
+            'candidateIntegrity', 'installed', 'applicationReady', 'editorClipboardAndHistory',
+            'editorSearchReplaceUndo', 'connectedAndQueried', 'editorFailureNavigationAndRecovery',
+            'editPreviewAndCommit', 'editRollbackAndReadback', 'csvMatchesMysql', 'cleanExit'
+          ]
+          const checks = report.checks
+          assert.ok(checks && typeof checks === 'object' && !Array.isArray(checks) && Object.keys(checks).length > 0)
+          for (const name of requiredChecks) assert.equal(checks[name], true, `Acceptance check failed: ${name}`)
+          assert.ok(Object.values(checks).every((value) => value === true), 'Every acceptance check must be true')
+          assert.equal(report.installerSha256, manifest.files[0].sha256)
+          assert.match(report.binarySha256, /^[a-f0-9]{64}$/i)
+          console.log('Candidate manifest, acceptance identity, hashes and all UI checks verified.')
+          '@ | node --input-type=module
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate acceptance evidence gate failed.' }
+      - name: Save the accepted candidate only after successful acceptance
+        if: success()
+        uses: actions/upload-artifact@v4
         with:
           name: windows-x64-accepted-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             native-candidates/win-x64/
             candidate-acceptance.json
           if-no-files-found: error
+      - name: Save unverified candidate after failed acceptance
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-unverified-after-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: native-candidates/win-x64/
+          if-no-files-found: warn

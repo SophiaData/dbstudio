@@ -29,6 +29,8 @@ export interface SqlScriptRules {
   readonly supportsEscapeStrings?: boolean
   /** PostgreSQL: 块注释可嵌套, 结束标记只关闭最内层. */
   readonly supportsNestedBlockComments?: boolean
+  /** MySQL: DELIMITER directives select a multi-character routine terminator. */
+  readonly supportsDelimiterDirectives?: boolean
 }
 
 export const SQLITE_SCRIPT_RULES: SqlScriptRules = {
@@ -48,7 +50,18 @@ export const POSTGRESQL_SCRIPT_RULES: SqlScriptRules = {
   supportsBeginEndBlocks: false,
   statementTerminators: [';'],
   supportsEscapeStrings: true,
-  supportsNestedBlockComments: true
+  supportsNestedBlockComments: true,
+  supportsDelimiterDirectives: false
+}
+
+export const MYSQL_SCRIPT_RULES: SqlScriptRules = {
+  lineCommentPrefixes: ['--', '#'],
+  blockComment: { start: '/*', end: '*/' },
+  supportsDollarQuotedStrings: false,
+  supportsBeginEndBlocks: true,
+  statementTerminators: [';'],
+  supportsBacktickIdentifiers: true,
+  supportsDelimiterDirectives: true
 }
 
 export class SqlScriptParseError extends Error {
@@ -84,10 +97,13 @@ export function splitStatements(
   let dollarTag = ''
   let segmentStart = 0
   let segmentHasCode = false
-  let blockDepth = 0
+  let blockStack: string[] = []
   let commentDepth = 0
-  let createTrigger = false
+  let createBlock = false
   let sawCreate = false
+  // MySQL client DELIMITER directives replace the active terminator until the
+  // next directive. The initial value remains the first configured terminator.
+  let activeTerminator: string = rules.statementTerminators[0] as string
   // PostgreSQL E 前缀字符串：反斜杠转义下一个字符，转义后的引号不结束字符串。
   let escapeString = false
   // Offset where the currently open string, identifier, comment or dollar quote began.
@@ -119,10 +135,10 @@ export function splitStatements(
   const resetSegment = (nextStart: number): void => {
     segmentStart = nextStart
     segmentHasCode = false
-    blockDepth = 0
+    blockStack = []
     commentDepth = 0
     escapeString = false
-    createTrigger = false
+    createBlock = false
     sawCreate = false
   }
 
@@ -182,6 +198,27 @@ export function splitStatements(
         i += 1
       }
       continue
+    }
+
+    if (rules.supportsDelimiterDirectives === true && state === 'normal' && (i === 0 || sql[i - 1] === '\n' || sql[i - 1] === '\r')) {
+      let cursor = i
+      while (cursor < sql.length && (sql[cursor] === ' ' || sql[cursor] === '\t')) cursor += 1
+      const directive = sql.slice(cursor).match(/^delimiter(?:[ \t]+)([^ \t\r\n]+)/i)
+      if (directive) {
+        const lineEnd = (() => {
+          const newline = sql.slice(cursor).search(/[\r\n]/)
+          return newline < 0 ? sql.length : cursor + newline
+        })()
+        const delimiter = directive[1]!
+        if (delimiter.startsWith('--') || delimiter.startsWith('#') || delimiter.includes('/*') || delimiter.includes('*/')) {
+          throw new SqlScriptParseError('DELIMITER 指令的终止符无效', cursor, lineAt(sql, cursor))
+        }
+        if (segmentHasCode) pushSegment(i)
+        activeTerminator = delimiter
+        resetSegment(lineEnd)
+        i = lineEnd
+        continue
+      }
     }
 
     const linePrefix = linePrefixes.find((prefix) => sql.startsWith(prefix, i))
@@ -268,18 +305,34 @@ export function splitStatements(
 
       if (rules.supportsBeginEndBlocks) {
         if (word === 'create') sawCreate = true
-        else if (word === 'trigger' && sawCreate) createTrigger = true
+        else if (sawCreate && ['trigger', 'procedure', 'function', 'event'].includes(word)) createBlock = true
         // CASE opens its own END; counting it as a block end would close the
-        // trigger body early and split on the next inner semicolon.
-        else if (createTrigger && word === 'case') blockDepth += 1
-        else if (createTrigger && word === 'begin') blockDepth += 1
-        else if (createTrigger && word === 'end' && blockDepth > 0) blockDepth -= 1
+        // routine body early and split on the next inner terminator.
+        else if (createBlock && word === 'case') blockStack.push('case')
+        else if (createBlock && word === 'begin') blockStack.push('begin')
+        else if (createBlock && ['if', 'loop', 'while', 'repeat'].includes(word)) blockStack.push(word)
+        else if (createBlock && word === 'end') {
+          const suffix = sql.slice(i).match(/^(\s*)(if|loop|while|repeat|case)\b/i)
+          const suffixWord = suffix?.[2]?.toLowerCase()
+          const top = blockStack.at(-1)
+          if (suffixWord !== undefined) {
+            if (top === suffixWord) blockStack.pop()
+            // Consume END IF / END LOOP / END WHILE / END REPEAT / END CASE as one
+            // closing token; otherwise the suffix would be mistaken for a new IF
+            // or loop block on the next scan iteration.
+            i += suffix![0].length
+          } else if (top === 'begin' || top === 'case') {
+            blockStack.pop()
+          }
+        }
       }
       continue
     }
 
-    const terminator = terminators.find((candidate) => sql.startsWith(candidate, i))
-    if (terminator !== undefined && blockDepth === 0) {
+    const terminator = rules.supportsDelimiterDirectives === true
+      ? activeTerminator
+      : terminators.find((candidate) => sql.startsWith(candidate, i))
+    if (terminator !== undefined && sql.startsWith(terminator, i) && blockStack.length === 0) {
       pushSegment(i)
       resetSegment(i + terminator.length)
       i += terminator.length
@@ -301,6 +354,9 @@ export function splitStatements(
   if (state === 'dollarQuote') {
     const offset = Math.min(unclosedStart, sql.length)
     throw new SqlScriptParseError(`SQL 脚本中存在未闭合的 dollar quote ${dollarTag}`, offset, lineAt(sql, offset))
+  }
+  if (rules.supportsBeginEndBlocks && createBlock && blockStack.length > 0) {
+    throw new SqlScriptParseError('SQL 脚本中存在未闭合的例程块', Math.min(segmentStart, sql.length), lineAt(sql, Math.min(segmentStart, sql.length)))
   }
 
   pushSegment(sql.length)

@@ -300,7 +300,7 @@ export function useWorkbench() {
       dialects.value = await backend.listDialects()
       await refreshConnections()
       const migration = await migrationStatus()
-      migrationWarning.value = migration.legacySecretsRequireReentry ? '已迁移旧连接配置，请编辑连接并重新输入密码。' : migration.warnings.join('；')
+      migrationWarning.value = migration.warnings.join('；')
     } catch (cause) { setStatus(errorText(cause), true) }
     finally { booting.value = false }
   }
@@ -552,7 +552,7 @@ export function useWorkbench() {
   }
   function editableSource(tab: ResultTab) {
     const connection = connections.value.find((c) => c.id === tab.connectionId)
-    return !tab.invalidated && Boolean(tab.table?.kind === 'table' && tab.description?.hasUniqueKey && connection?.connected && connection.capabilities?.supportsInlineEdit)
+    return !tab.invalidated && Boolean(tab.table?.kind === 'table' && tab.description?.hasUniqueKey && tab.description?.metadataStatus !== 'incomplete' && connection?.connected && connection.capabilities?.supportsInlineEdit)
   }
   function canEdit(tab: ResultTab) {
     return !executing.value && !tab.busy && !locks.has(tab.connectionId) && editableSource(tab)
@@ -622,6 +622,22 @@ export function useWorkbench() {
     if (!(await guardLocal(tab, '翻页'))) return
     await fetchTabPage(tab, targetOffset, size)
   }
+  /**
+   * 按页码随机读取结果页。页码从 1 开始；这里不依赖 COUNT 或 hasMore，
+   * 因为后端的 total 可能未知且 hasMore 只是当前页的推断。空页也会被保留，
+   * 这样用户可以明确看到超出末页，并用上一页返回，而不会重放 SQL。
+   */
+  async function jumpToPage(tab: ResultTab, pageNumber: number) {
+    if (!Number.isSafeInteger(pageNumber) || pageNumber < 1) throw new Error('页码必须是大于等于 1 的整数')
+    if (pendingEditors.has(tab.id)) throw new Error('请先保存或取消正在编辑的单元格/新增行')
+    if (!tab.result?.cursorId || !tab.page || tab.busy || tab.invalidated) return
+    const size = tab.pageSize ?? PAGE_SIZE
+    const targetOffset = (pageNumber - 1) * size
+    if (!Number.isSafeInteger(targetOffset)) throw new Error('页码超出可跳转范围')
+    if (targetOffset === tab.page.offset) return
+    if (!(await guardLocal(tab, '跳转结果页'))) return
+    await fetchTabPage(tab, targetOffset, size)
+  }
   async function changePageSize(tab: ResultTab, size: number) {
     if (!RESULT_PAGE_SIZES.some(candidate => candidate === size)) throw new Error('每页行数只支持 100、200、500 或 1,000')
     if (pendingEditors.has(tab.id)) throw new Error('请先保存或取消正在编辑的单元格/新增行')
@@ -688,7 +704,9 @@ export function useWorkbench() {
       review.plan = await backend.previewRowUpdates(review.tableId!, review.updates)
       assertCurrent()
     }
-    const existing = state.active ? `已有事务：${state.pendingAffected} 行未提交。` : '已有事务：无。'
+    const existing = state.active
+      ? state.pendingKnown === false ? '已有事务：未提交改动数量未知。' : `已有事务：${state.pendingAffected} 行未提交。`
+      : '已有事务：无。'
     const detail = reviews.map(({ tab, updates, plan }) =>
       `表「${tab.table!.name}」（标签「${tab.title}」）：${updates.length} 行草稿\n` +
       plan!.statements.map(({ sql, parameters }) => `${sql}\n参数（按占位符顺序） ${JSON.stringify(parameters)}`).join('\n\n')
@@ -702,7 +720,10 @@ export function useWorkbench() {
     assertCurrent()
     const confirmedState = await readTransaction(id)
     assertCurrent()
-    if (confirmedState.active !== state.active || confirmedState.pendingAffected !== state.pendingAffected) {
+    if (confirmedState.active !== state.active ||
+        confirmedState.pendingAffected !== state.pendingAffected ||
+        confirmedState.pendingKnown !== state.pendingKnown ||
+        confirmedState.dirty !== state.dirty) {
       throw new Error('事务状态已变化，请重新预览')
     }
     for (let index = 0; index < reviews.length; index++) {
@@ -821,10 +842,15 @@ export function useWorkbench() {
   async function guardConnection(id: string, action: string) {
     assertNoPendingEditors(id)
     const connection = connections.value.find((c) => c.id === id)
-    const state = connection?.connected ? await readTransaction(id) : { active: false, pendingAffected: 0 }
+    const state: TransactionState = connection?.connected
+      ? await readTransaction(id)
+      : { active: false, pendingAffected: 0, pendingKnown: true, dirty: false }
     const dirty = tabs.value.filter((tab) => tab.connectionId === id).reduce((sum, tab) => sum + tab.dirty.size, 0)
     if (!state.active && !dirty) return true
-    const choice = await askDecision(action, `当前连接有 ${dirty} 行本地修改${state.active ? `，事务中有 ${state.pendingAffected} 行未提交` : ''}。该操作影响此连接的全部标签。`, [
+    const transactionText = state.active
+      ? state.pendingKnown === false ? '，事务中未提交改动数量未知' : `，事务中有 ${state.pendingAffected} 行未提交`
+      : ''
+    const choice = await askDecision(action, `当前连接有 ${dirty} 行本地修改${transactionText}。该操作影响此连接的全部标签。`, [
       { value: 'commit', label: '应用并提交' }, { value: 'rollback', label: '放弃并回滚', danger: true }, { value: 'cancel', label: '取消' }
     ])
     if (choice === 'cancel') return false
@@ -1047,6 +1073,7 @@ export function useWorkbench() {
     applyTab: (tab: ResultTab) => withConnectionOperation(tab.connectionId, () => reviewAndApplyTab(tab)),
     reviewAndApplyTab: (tab: ResultTab) => withConnectionOperation(tab.connectionId, () => reviewAndApplyTab(tab)),
     pageTab: (tab: ResultTab, direction: number) => withConnectionOperation(tab.connectionId, () => pageTab(tab, direction)),
+    jumpToPage: (tab: ResultTab, pageNumber: number) => withConnectionOperation(tab.connectionId, () => jumpToPage(tab, pageNumber)),
     changePageSize: (tab: ResultTab, size: number) => withConnectionOperation(tab.connectionId, () => changePageSize(tab, size)),
     reloadTab: (tab: ResultTab, guard = true) => withConnectionOperation(tab.connectionId, () => reloadTab(tab, guard)),
     transformTab: (tab: ResultTab, order = tab.order) => withConnectionOperation(tab.connectionId, () => transformTab(tab, order)),

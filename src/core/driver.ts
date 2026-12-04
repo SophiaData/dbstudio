@@ -602,12 +602,14 @@ export interface DialectField {
    * ===== 为什么需要它（而不是让用户手写字符串）=====
    *
    * 有些连接参数是**闭集**，典型就是 PostgreSQL 的 `sslmode`
-   * （disable / allow / prefer / require / verify-ca / verify-full）。
+   * （disable / require / verify-ca / verify-full）。`allow` / `prefer` 会允许
+   * plaintext fallback，在 native driver 中明确拒绝，不作为安全选项展示。
    * 让用户自由输入会带来两类问题：
    *   1. 拼错（`verify_full`、`required`）——错误只会到连接时才暴露，
    *      而用户已经填完整个表单、点了「连接」，反馈链路很长；
-   *   2. 各取值之间的语义差别很细微（`require` 与 `verify-ca` 差在**要不要校验证书**），
-   *      纯输入框没有任何提示，用户只能靠猜。
+   *   2. 各取值之间的语义差别很细微（`require` 只要求加密，不验证证书/主机名；
+   *      `verify-ca` 验证证书链但不验证主机名；`verify-full` 两者都验证），纯输入框没有任何提示，
+   *      用户只能靠猜。
    *
    * 用下拉框把「可选集合」变成**可枚举的契约**，UI 负责渲染成 select，
    * adapter 仍然要校验（UI 不是唯一入口，SDK 用户可以绕过它）。

@@ -62,17 +62,18 @@ export interface ConnectionSummary {
    * 密码（凭据）是否已安全保存。
    *
    * 为什么单独一个字段：`persisted === true` 表示**配置**存下了，
-   * 但密码是另一条通道（走 OS 级加密）。当系统不支持安全存储
-   * （`safeStorage.isEncryptionAvailable() === false`，常见于 Linux 无 keyring）
-   * 时，我们**拒绝保存密码**而不是退化成明文。
+   * 但密码是另一条通道（走 OS SecretStore）。当系统凭据库不可用或写入失败时，
+   * native core 将连接标记为 `memory-only`，不会把密码退化成明文或写入配置文件。
    *
-   * 于是出现一种必须让用户看见的状态：配置存了、密码没存。
+   * 于是出现一种必须让用户看见的状态：当前进程可用，但重启后连接不会恢复。
    * 若不给这个字段，用户重启后连接会失败，且完全不知道为什么——
    * 这类"看起来成功、实际少了关键部分"的体验比直接报错更糟。
    *
    * `null` 表示该连接本就不需要密码（例如 SQLite 文件库）。
    */
   readonly secretStored: boolean | null
+  readonly credentialState?: 'persisted' | 'memory-only' | 'cleanup-pending'
+  readonly warnings?: readonly string[]
   /**
    * 该连接的配置参数（**不含密码**）。
    *
@@ -426,7 +427,7 @@ export interface DbStudioApi {
    */
   chooseImportFile(): Promise<string | null>
 
-  /** 选择 .sql 文件并读回内容；只接受 .sql 后缀。 */
+  /** 选择 .sql 文件并读回内容；只接受 .sql 后缀。仅打开文件，不自动执行。 */
   chooseSqlFile(): Promise<{ path: string; content: string } | null>
 }
 

@@ -501,6 +501,42 @@ await test('partial_apply_failure_preserves_all_drafts_and_prior_transaction', a
   assert.deepEqual(ipcCalls.slice(start), ['applyEdits', 'transactionState'])
 })
 
+await test('random_page_jump_fetches_offset_without_replaying_sql', async (f) => {
+  const calls = []
+  nativeMethods.fetchResultPage = async (...args) => { calls.push(args); return f.makePage(400) }
+  const runQueries = []
+  nativeMethods.runQuery = async (...args) => { runQueries.push(args); return f.makePage(0) }
+  await f.wb.jumpToPage(f.tab, 3)
+  assert.deepEqual(calls, [['synthetic-cursor-1', 400, 200]])
+  assert.equal(runQueries.length, 0)
+  assert.equal(f.tab.page.offset, 400)
+  assert.equal(f.tab.page.rows[0].index, 400)
+})
+await test('random_page_jump_preserves_draft_guard_and_accepts_unknown_total_empty_page', async (f) => {
+  f.tab.dirty.set(0, { changes: { body: text('draft') } })
+  f.wb.pendingEditors.add(f.tab.id)
+  nativeMethods.fetchResultPage = async () => f.makePage(600)
+  await assert.rejects(f.wb.jumpToPage(f.tab, 4), /编辑/)
+  assert.equal(f.tab.page.offset, 0)
+  f.wb.pendingEditors.delete(f.tab.id)
+  f.tab.dirty.clear()
+  nativeMethods.fetchResultPage = async (_cursor, offset) => ({ ...f.makePage(offset), rows: [], returned: 0, hasMore: false })
+  await f.wb.jumpToPage(f.tab, 99)
+  assert.equal(f.tab.page.offset, 19600)
+  assert.equal(f.tab.page.returned, 0)
+})
+await test('late_random_page_response_cannot_replace_newer_page', async (f) => {
+  const request = defer()
+  nativeMethods.fetchResultPage = () => request.promise
+  const moving = f.wb.jumpToPage(f.tab, 3)
+  assert.equal(f.tab.busy, true)
+  f.tab.generation++
+  request.resolve(f.makePage(400))
+  await moving
+  assert.equal(f.tab.page.offset, 0)
+  assert.equal(f.tab.busy, false)
+})
+
 for (const navigation of ['page', 'size']) {
   for (const outcome of ['success', 'failure']) {
     await test(`full_cell_${outcome}_cannot_open_an_editor_during_${navigation}`, async (f) => {

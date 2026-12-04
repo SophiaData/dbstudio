@@ -2,7 +2,12 @@
 
 日期：2026-11-07。基线：`7fadb00d6f9ee2cbf87949e9f908517c508a2956`。状态：首轮核心、性能及静态取证已收口；后续六项数据库业务问题已在源码修复，见[业务修复报告](business-workflows.md)。下列安装和长期观察条件为后置平台验收范围，不作为继续业务代码工作的前置；未实际运行的场景不能据此宣称无缺陷。
 
-## ACC-MAC-SIG-001：应用包严格签名校验失败
+## CI 证据状态与安装边界
+
+GitHub Actions 的 secure fixture 结果以 `passed`、`failed`、`blocked` 或 `not-run` 记录，并绑定同一次 workflow 的 commit、run、attempt 与 artifact。SQL secure fixture 的 SSH 镜像构建若被 runner 拒绝，属于 `blocked`（`reason: SSH_IMAGE_BUILD_FAILED`、`testsRun: false`），不能算驱动测试通过。
+
+新增 macOS candidate workflow 只验证同一次 release run 的来源、版本和 SHA-256，随后在 `macos-15` 只读挂载 arm64 DMG、复制到新的临时目录并检查 bundle/架构。该静态证据不覆盖首次启动、签名、公证、keyring 或人工 GUI 交互；这些状态保持 `not-run`，需独立干净 Mac 会话验收。
+
 
 - 类型：发布包静态校验异常；运行影响与优先级尚待干净环境启动验证，暂不定为 P1，也不声称应用无法运行。
 - 用例：I01，macOS 27.2 arm64，v0.8.1 正式 DMG。

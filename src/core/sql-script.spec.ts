@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest'
 
 import {
   POSTGRESQL_SCRIPT_RULES,
+  MYSQL_SCRIPT_RULES,
   SQLITE_SCRIPT_RULES,
   SqlScriptParseError,
   splitStatements
@@ -77,12 +78,75 @@ describe('SQL 脚本切分', () => {
     expect(statements.map((item) => item.sql)).toEqual(["SELECT E'a\\';b'", 'SELECT 2'])
   })
 
+  test('MySQL DELIMITER 指令切分存储过程，并忽略反引号与 # 注释中的分号', () => {
+    const script = [
+      'DELIMITER //',
+      'CREATE PROCEDURE p() BEGIN',
+      '  SELECT `a;b`; # inner ; comment',
+      'END//',
+      'DELIMITER ;',
+      'SELECT 2;'
+    ].join('\n')
+    const statements = splitStatements(script, MYSQL_SCRIPT_RULES)
+    expect(statements.map((item) => item.sql)).toEqual([
+      'CREATE PROCEDURE p() BEGIN\n  SELECT `a;b`; # inner ; comment\nEND',
+      'SELECT 2'
+    ])
+  })
+
+  test('MySQL DELIMITER 指令必须位于行首且终止符不能伪装为注释', () => {
+    expect(splitStatements('SELECT 1; delimiter //\nSELECT 2;', MYSQL_SCRIPT_RULES).map((item) => item.sql))
+      .toEqual(['SELECT 1', 'delimiter //\nSELECT 2'])
+    expect(() => splitStatements('DELIMITER #\nSELECT 1#', MYSQL_SCRIPT_RULES)).toThrow(SqlScriptParseError)
+  })
+
   test('SQLite 触发器 BEGIN...END 内的分号不拆分语句', () => {
     const script = 'CREATE TRIGGER t AFTER INSERT ON a BEGIN UPDATE b SET x = 1; END; SELECT 2;'
     const statements = splitStatements(script)
     expect(statements.length).toBe(2)
     expect(statements[0]?.sql).toContain('BEGIN')
     expect(statements[1]?.sql).toBe('SELECT 2')
+  })
+
+  test('MySQL DELIMITER 与例程块保持完整，并识别反引号标识符', () => {
+    const statements = splitStatements([
+      'DELIMITER $$',
+      'CREATE PROCEDURE p() BEGIN',
+      '  SELECT `a;b`;',
+      'END$$',
+      'DELIMITER ;',
+      'SELECT 2;'
+    ].join('\n'), MYSQL_SCRIPT_RULES)
+    expect(statements.map((item) => item.sql)).toEqual([
+      'CREATE PROCEDURE p() BEGIN\n  SELECT `a;b`;\nEND',
+      'SELECT 2'
+    ])
+  })
+
+  test('MySQL IF、LOOP、WHILE、REPEAT 与 CASE 块不会被内部终止符误切', () => {
+    const statements = splitStatements([
+      'DELIMITER //',
+      'CREATE PROCEDURE p() BEGIN',
+      '  IF 1 THEN SELECT 1; ELSE SELECT 2; END IF;',
+      '  LOOP',
+      '    SELECT 3;',
+      '    LEAVE loop_label;',
+      '  END LOOP;',
+      '  WHILE 0 DO SELECT 4; END WHILE;',
+      '  REPEAT SELECT 5; UNTIL 1 END REPEAT;',
+      '  CASE 1 WHEN 1 THEN SELECT 6; ELSE SELECT 7; END CASE;',
+      'END//',
+      'DELIMITER ;',
+      'SELECT 8;'
+    ].join('\n'), MYSQL_SCRIPT_RULES)
+    expect(statements.map((item) => item.sql)).toHaveLength(2)
+    expect(statements[0]?.sql).toContain('END CASE;')
+    expect(statements[1]?.sql).toBe('SELECT 8')
+  })
+
+  test('无终止符或未闭合例程块时拒绝而不误切', () => {
+    expect(() => splitStatements('DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1;', MYSQL_SCRIPT_RULES)).toThrow(SqlScriptParseError)
+    expect(() => splitStatements('DELIMITER //\nCREATE PROCEDURE p() BEGIN IF 1 THEN SELECT 1; END//', MYSQL_SCRIPT_RULES)).toThrow(SqlScriptParseError)
   })
 
   test('未闭合的块注释与 dollar quote 抛出带行号的解析错误', () => {

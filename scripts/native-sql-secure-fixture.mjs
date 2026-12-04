@@ -20,7 +20,32 @@ class FixtureFailure extends Error {
   constructor(code) { super(code); this.code = code }
 }
 const requireFixture = (condition, code) => { if (!condition) throw new FixtureFailure(code) }
-const pause = (ms) => new Promise((done) => setTimeout(done, ms))
+function pause(ms, signal) {
+  if (!signal) return new Promise((done) => setTimeout(done, ms))
+  if (signal.aborted) return Promise.reject(new FixtureFailure('FIXTURE_CANCELLED'))
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      reject(new FixtureFailure('FIXTURE_CANCELLED'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw new FixtureFailure('FIXTURE_CANCELLED')
+}
+const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve))
+async function yieldToSignals(signal) {
+  // execFileSync blocks delivery of queued Node signal callbacks; yield after each
+  // long synchronous stage so cancellation is observed before starting more work.
+  await yieldToEventLoop()
+  throwIfAborted(signal)
+}
 function command(program, args, { env, input, timeout = 30000, code = 'SUBPROCESS_FAILED' } = {}) {
   try {
     return execFileSync(program, args, { cwd: ROOT, env, input, encoding: 'utf8',
@@ -42,14 +67,18 @@ function checkFile(path) {
   requireFixture(info.isFile() && !info.isSymbolicLink() && (info.mode & 0o777) === 0o600, 'PRIVATE_FILE_MODE_INVALID')
 }
 function backups() {
-  const path = join(ROOT, 'backups')
+  const path = process.env.RUNNER_TEMP
+    ? join(process.env.RUNNER_TEMP, 'dbstudio-native-sql-secure-evidence')
+    : join(ROOT, 'backups')
   try {
     const info = lstatSync(path)
-    requireFixture(info.isDirectory() && !info.isSymbolicLink(), 'BACKUPS_DIRECTORY_UNSAFE')
+    requireFixture(info.isDirectory() && !info.isSymbolicLink() && (info.mode & 0o777) === 0o700, 'BACKUPS_DIRECTORY_UNSAFE')
   } catch (error) {
     if (error instanceof FixtureFailure) throw error
     requireFixture(error.code === 'ENOENT', 'BACKUPS_DIRECTORY_UNAVAILABLE')
-    mkdirSync(path, { mode: 0o700 })
+    mkdirSync(path, { recursive: true, mode: 0o700 })
+    const info = lstatSync(path)
+    requireFixture(info.isDirectory() && !info.isSymbolicLink() && (info.mode & 0o777) === 0o700, 'BACKUPS_DIRECTORY_UNSAFE')
   }
   return path
 }
@@ -216,22 +245,24 @@ function publishedPort(fixture) {
   requireFixture(host === '127.0.0.1' && /^\d+$/.test(raw) && Number(raw) > 0 && Number(raw) <= 65535, 'PUBLISHED_PORT_INVALID')
   return Number(raw)
 }
-async function healthy(fixture) {
+async function healthy(fixture, signal) {
   const deadline = Date.now() + HEALTH_LIMIT_MS
   while (Date.now() < deadline) {
+    throwIfAborted(signal)
     const status = docker(['inspect', '--format', '{{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{end}}', fixture.id],
       { timeout: Math.max(1, Math.min(4000, deadline - Date.now())), code: 'HEALTH_INSPECTION_FAILED' })
+    throwIfAborted(signal)
     if (status === 'true healthy') return
     requireFixture(status.startsWith('true ') && status !== 'true unhealthy', 'FIXTURE_UNHEALTHY')
-    await pause(Math.min(1000, Math.max(1, deadline - Date.now())))
+    await pause(Math.min(1000, Math.max(1, deadline - Date.now())), signal)
   }
   throw new FixtureFailure('HEALTH_TIMEOUT')
 }
 function nativeTest(name, env) {
   let output
   try {
-    output = execFileSync('cargo', ['test', '-p', 'dbstudio-drivers', '--test', 'network_secure', name,
-      '--', '--ignored', '--exact', '--test-threads=1'], { cwd: ROOT, env, encoding: 'utf8',
+    output = execFileSync('cargo', ['test', '--locked', '-p', 'dbstudio-drivers', '--test', 'network_secure', name,
+      '--', '--ignored', '--exact', '--test-threads=1'], { cwd: ROOT, env: { ...env, CARGO_TERM_COLOR: 'never' }, encoding: 'utf8',
       stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 8 * 1024 * 1024, timeout: 180000, killSignal: 'SIGKILL' })
   } catch (error) {
     // Retain only known source-defined stage names, never native error/log/data text.
@@ -250,6 +281,8 @@ function nativeTest(name, env) {
 export async function main(args = process.argv.slice(2)) {
   requireFixture(args.length === 0 || (args.length === 1 && args[0] === '--prepare-only'), 'ARGUMENTS_INVALID')
   const prepareOnly = args[0] === '--prepare-only'
+  // Live fixtures are GitHub Actions evidence only; local use is limited to preparation.
+  requireFixture(prepareOnly || process.env.GITHUB_ACTIONS === 'true', 'CI_ONLY_LIVE_FIXTURE')
   requireFixture(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0', 'TLS_BYPASS_FORBIDDEN')
   const previousMask = process.umask(0o077)
   const runId = randomUUID().replaceAll('-', '')
@@ -271,8 +304,19 @@ export async function main(args = process.argv.slice(2)) {
   let testsPassed = false
   let cleanupPassed = true
   let preparationPassed = false
+  let cancelSignal = null
+  const abortController = new AbortController()
+  const signalHandlers = ['SIGINT', 'SIGTERM', 'SIGHUP'].map((signal) => {
+    const handler = () => {
+      cancelSignal ??= signal
+      abortController.abort()
+    }
+    process.on(signal, handler)
+    return [signal, handler]
+  })
   const check = (name, passed = true, code = 'OK') => checks.push({ name, result: passed ? 'passed' : 'failed', code })
   try {
+    throwIfAborted(abortController.signal)
     evidence = join(backups(), `native-sql-secure-${runId}`)
     privateDirectory(evidence)
     const tlsDirectory = join(evidence, 'tls'); privateDirectory(tlsDirectory)
@@ -303,16 +347,21 @@ export async function main(args = process.argv.slice(2)) {
     if (prepareOnly) {
       check('prepare-only-no-docker-or-cargo')
     } else {
+      throwIfAborted(abortController.signal)
       docker(['info', '--format', '{{.ServerVersion}}'], { code: 'DOCKER_UNAVAILABLE' })
+      await yieldToSignals(abortController.signal)
       // Build context contains only the public Dockerfile, never credentials or private keys.
       docker(['build', '--label', `${LABEL}=${runId}`, '--tag', sshImage, buildDirectory], { timeout: 180000, code: 'SSH_IMAGE_BUILD_FAILED' })
+      await yieldToSignals(abortController.signal)
       network.attempted = true
       // An internal-only Docker bridge does not expose published loopback ports here.
       // This per-run bridge keeps aliases separate and all published bindings on 127.0.0.1.
       const networkId = docker(['network', 'create', '--driver', 'bridge', '--label', `${LABEL}=${runId}`, network.name], { code: 'NETWORK_CREATE_FAILED' })
       requireFixture(/^[a-f0-9]{64}$/.test(networkId), 'NETWORK_ID_INVALID')
       network.id = networkId; ownedNetwork(network, runId)
+      await yieldToSignals(abortController.signal)
       for (const fixture of fixtures) {
+        throwIfAborted(abortController.signal)
         const start = fixture.kind === 'ssh' ? [] : ['--entrypoint', '/bin/sh']
         const mount = ['--mount', `type=bind,src=${evidence},dst=/fixture,readonly`]
         const publish = fixture.publish ? ['--publish', `127.0.0.1::${fixture.port}`] : []
@@ -330,8 +379,10 @@ export async function main(args = process.argv.slice(2)) {
         requireFixture(/^[a-f0-9]{64}$/.test(id), 'CONTAINER_ID_INVALID')
         fixture.id = id; ownedContainer(fixture, runId)
         if (fixture.publish) fixture.hostPort = publishedPort(fixture)
+        await yieldToSignals(abortController.signal)
       }
-      const health = await Promise.allSettled(fixtures.map(healthy))
+      const health = await Promise.allSettled(fixtures.map((fixture) => healthy(fixture, abortController.signal)))
+      throwIfAborted(abortController.signal)
       const failed = health.find((result) => result.status === 'rejected')
       if (failed) throw failed.reason
       check('dedicated-pg-mysql-and-pinned-ssh-healthy')
@@ -349,13 +400,18 @@ export async function main(args = process.argv.slice(2)) {
       privateFile(join(evidence, 'native-tests.env'), envText(nativeEnv))
       // Child trust/config is explicit, never add the synthetic CA to system roots.
       const env = { ...process.env, ...nativeEnv }
+      await yieldToSignals(abortController.signal)
       let failures = 0
       for (const name of TESTS) {
+        throwIfAborted(abortController.signal)
         try { nativeTest(name, env); check(name) }
         catch (error) {
           failures++
           check(name, false, error instanceof FixtureFailure ? error.code : 'NATIVE_SECURE_TEST_FAILED')
         }
+        // Sync Cargo invocations cannot be interrupted by this handler; yield here
+        // before another test so a queued cancellation cannot continue the suite.
+        await yieldToSignals(abortController.signal)
       }
       requireFixture(failures === 0, 'NATIVE_SECURE_TESTS_FAILED')
       testsPassed = true
@@ -390,9 +446,13 @@ export async function main(args = process.argv.slice(2)) {
         check('private-network-inactive-and-retained')
       } catch { cleanupPassed = false; check('private-network-inactive-and-retained', false, 'NETWORK_CLEANUP_OR_OWNERSHIP_FAILED') }
     }
-    const passed = !prepareOnly && testsPassed && cleanupPassed
+    // Cleanup uses synchronous Docker calls; yield once so a queued signal is recorded
+    // before the authoritative cancellation fields are written.
+    await yieldToEventLoop()
+    const cancelled = cancelSignal !== null
+    const passed = !cancelled && !prepareOnly && testsPassed && cleanupPassed
     const report = { runId, mode: prepareOnly ? 'prepare-only' : 'live-native-secure', preparationPassed,
-      testsPassed, cleanupPassed, passed,
+      testsPassed, cleanupPassed, cancelled, signal: cancelSignal, passed,
       limitations: ['mysql-ssh-verify-full-explicitly-unsupported', 'mysql-ssh-test-is-ssh-only-not-tls'],
       checks, fixtures: fixtures.map(({ kind, name, image, id, stopped }) => ({ kind, name, image, id, stopped })),
       network: { name: network.name, id: network.id, retainedInactive: network.retainedInactive } }
@@ -403,8 +463,10 @@ export async function main(args = process.argv.slice(2)) {
       report.passed = false
       check('private-report', false, 'REPORT_WRITE_FAILED')
     }
+    for (const [signal, handler] of signalHandlers) process.removeListener(signal, handler)
     process.umask(previousMask)
-    // Deliberately print no child output, errors, env, host key, logs, certificates or credentials.
+    // The workflow redirects this full report to RUNNER_TEMP; it is never uploaded as an artifact.
+    // The public artifact is generated separately from this private machine-readable report.
     console.log(JSON.stringify(report, null, 2))
     if (!reportPassed) console.error('Native SQL secure fixture: REPORT_WRITE_FAILED')
     return reportPassed && cleanupPassed && (prepareOnly ? preparationPassed : passed) ? 0 : 1

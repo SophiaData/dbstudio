@@ -37,6 +37,9 @@ export function backendCall<K extends BackendMethod>(method: K, ...args: Backend
 export interface MigrationStatus {
   legacyConfigImported: boolean
   legacySecretsRequireReentry: boolean
+  legacySqlHistoryImported: boolean
+  legacySavedSqlImported: boolean
+  pendingCredentialCleanupCount: number
   warnings: string[]
 }
 export function migrationStatus(): Promise<MigrationStatus> {

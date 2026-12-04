@@ -1,5 +1,6 @@
 //! Native Redis metadata browsing only. No command execution, value reads or business writes.
 //! TCP/TLS + ACL/password authentication. TLS always verifies system roots and hostnames.
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use dbstudio_protocol::{ConnectionConfig, Driver, DriverError, DriverResult, SecretMap};
 use redis::{Connection, ConnectionAddr, ConnectionInfo, RedisConnectionInfo};
 use serde_json::{json, Value};
@@ -92,9 +93,8 @@ pub fn parse_keyspace(info: &str) -> Vec<(u32, u64)> {
 
 pub struct RedisDriver { connection: Option<Connection>, pattern: String }
 
-/// Render a Redis key without losing bytes. UTF-8 keys are shown unchanged;
-/// binary keys escape invalid bytes as `\xNN` and double their backslashes so
-/// two byte-different keys never render the same.
+/// Render a Redis key for display without using it as an identity. UTF-8 keys are shown unchanged;
+/// binary keys escape invalid bytes as `\\xNN` and double their backslashes.
 fn display_key(key: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(key) { return text.to_owned() }
     let mut output = String::with_capacity(key.len());
@@ -119,6 +119,23 @@ fn append_text(text: &str, output: &mut String) {
     }
 }
 
+/// Encode key bytes into the opaque node identity. The display name must never be parsed back into bytes.
+fn key_id(db: u32, key: &[u8]) -> String {
+    format!("key:{db}:{}", URL_SAFE_NO_PAD.encode(key))
+}
+
+fn decode_key_id(id: &str) -> DriverResult<(u32, Vec<u8>)> {
+    let rest = id.strip_prefix("key:")
+        .ok_or_else(|| DriverError::new("not-found", "Redis 节点不存在"))?;
+    let (db, token) = rest.split_once(':')
+        .ok_or_else(|| DriverError::invalid("Redis key 节点标识无效"))?;
+    let db = db.parse::<u32>()
+        .map_err(|_| DriverError::invalid("Redis key 节点标识无效"))?;
+    let key = URL_SAFE_NO_PAD.decode(token.as_bytes())
+        .map_err(|_| DriverError::invalid("Redis key 节点标识无效"))?;
+    Ok((db, key))
+}
+
 impl RedisDriver {
     fn list_children(&mut self, parent: Option<&str>) -> DriverResult<Value> {
         let connection = self.connection.as_mut().ok_or_else(|| DriverError::new("backend-unavailable", "Redis 已断开"))?;
@@ -129,8 +146,14 @@ impl RedisDriver {
                 "parentId":null,"hasChildren":keys > 0,"meta":{"keys":keys,"pattern":self.pattern}
             })).collect()));
         };
-        if let Some(rest) = parent.strip_prefix("key:") {
-            if rest.split_once(':').and_then(|(db, _)| db.parse::<u32>().ok()).is_some() { return Ok(json!([])); }
+        if parent.starts_with("key:") {
+            // Validate and decode the opaque identity even though keys are leaves.
+            // This prevents forged/legacy display IDs from being silently accepted.
+            let (db, key) = decode_key_id(parent)?;
+            let _: () = redis::cmd("SELECT").arg(db).query(connection).map_err(redis_error)?;
+            let kind: String = redis::cmd("TYPE").arg(&key).query(connection).map_err(redis_error)?;
+            if kind == "none" { return Err(DriverError::new("not-found", "Redis 节点不存在")); }
+            return Ok(json!([]));
         }
         if parent.strip_prefix("more:").and_then(|db| db.parse::<u32>().ok()).is_some() { return Ok(json!([])); }
         let db = parent.strip_prefix("db:").and_then(|db| db.parse::<u32>().ok())
@@ -162,8 +185,9 @@ impl RedisDriver {
             let ttl: i64 = redis::cmd("PTTL").arg(&key).query(connection).map_err(redis_error)?;
             let ttl = if ttl == -1 { "永久".to_owned() } else if ttl < 0 { "已过期".to_owned() }
                 else { format!("{} 秒", ttl / 1000 + i64::from(ttl % 1000 != 0)) };
-            let key = display_key(&key);
-            refs.push(json!({"id":format!("key:{db}:{key}"),"kind":"folder","name":key,
+            let key_id = key_id(db, &key);
+            let name = display_key(&key);
+            refs.push(json!({"id":key_id,"kind":"folder","name":name,
                 "parentId":parent,"hasChildren":false,"meta":{"type":kind,"ttl":ttl}}));
         }
         if truncated {

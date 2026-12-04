@@ -103,6 +103,136 @@ fn statement_recovery(error:DriverError)->(bool,DriverError){
 fn snapshot_bounds(total:usize,offset:usize,limit:usize)->(usize,usize,bool){
     let start=offset.min(total);let end=start.saturating_add(limit).min(total);(start,end,start.saturating_add(limit)<total)
 }
+#[derive(Clone,Debug,PartialEq,Eq)]
+enum SqlToken{Word(String),QuotedIdentifier,Literal,Symbol(u8)}
+fn sql_tokens(sql:&str)->Vec<SqlToken>{
+    let bytes=sql.as_bytes();let mut tokens=Vec::new();let mut i=0;
+    while i<bytes.len(){
+        if bytes[i].is_ascii_whitespace(){i+=1;continue;}
+        if bytes[i]==b'-'&&bytes.get(i+1)==Some(&b'-'){i+=2;while i<bytes.len()&&bytes[i]!=b'\n'{i+=1;}continue;}
+        if bytes[i]==b'/'&&bytes.get(i+1)==Some(&b'*'){
+            i+=2;let mut depth=1;while i<bytes.len()&&depth>0{if bytes[i]==b'/'&&bytes.get(i+1)==Some(&b'*'){depth+=1;i+=2;}else if bytes[i]==b'*'&&bytes.get(i+1)==Some(&b'/'){depth-=1;i+=2;}else{i+=1;}}continue;
+        }
+        let escape_string=matches!(bytes[i],b'e'|b'E')&&bytes.get(i+1)==Some(&b'\'');
+        if bytes[i]==b'\''||escape_string{
+            if escape_string{i+=1;}i+=1;while i<bytes.len(){if escape_string&&bytes[i]==b'\\'&&i+1<bytes.len(){i+=2;continue;}if bytes[i]==b'\''{if bytes.get(i+1)==Some(&b'\''){i+=2;continue;}i+=1;break;}i+=1;}tokens.push(SqlToken::Literal);continue;
+        }
+        if bytes[i]==b'"'{i+=1;while i<bytes.len(){if bytes[i]==b'"'{if bytes.get(i+1)==Some(&b'"'){i+=2;continue;}i+=1;break;}i+=1;}tokens.push(SqlToken::QuotedIdentifier);continue;}
+        if bytes[i]==b'$'{
+            if let Some(end)=bytes[i+1..].iter().position(|b|*b==b'$'){
+                let tag=&bytes[i..=i+1+end];let body=&tag[1..tag.len()-1];
+                let valid=body.is_empty()||(body[0].is_ascii_alphabetic()||body[0]==b'_')&&body.iter().all(|b|b.is_ascii_alphanumeric()||*b==b'_');
+                if valid{i+=tag.len();if let Some(close)=bytes[i..].windows(tag.len()).position(|window|window==tag){i+=close+tag.len();}else{i=bytes.len();}tokens.push(SqlToken::Literal);continue;}
+            }
+        }
+        if bytes[i].is_ascii_digit()||(bytes[i]==b'.'&&bytes.get(i+1).is_some_and(|byte|byte.is_ascii_digit())){
+            i+=1;while i<bytes.len()&&bytes[i].is_ascii_digit(){i+=1;}
+            if bytes.get(i)==Some(&b'.'){i+=1;while i<bytes.len()&&bytes[i].is_ascii_digit(){i+=1;}}
+            if bytes.get(i).is_some_and(|byte|matches!(*byte,b'e'|b'E')){
+                i+=1;if bytes.get(i).is_some_and(|byte|matches!(*byte,b'+'|b'-')){i+=1;}
+                while i<bytes.len()&&bytes[i].is_ascii_digit(){i+=1;}
+            }
+            tokens.push(SqlToken::Literal);continue;
+        }
+        if let Some(first)=sql[i..].chars().next().filter(|character|!character.is_ascii()||character.is_alphabetic()||*character=='_'){
+            let start=i;i+=first.len_utf8();
+            while i<bytes.len(){
+                let Some(character)=sql[i..].chars().next() else{break;};
+                if !character.is_ascii()||character.is_alphanumeric()||character=='_'||character=='$'{i+=character.len_utf8();}else{break;}
+            }
+            tokens.push(SqlToken::Word(String::from_utf8_lossy(&bytes[start..i]).to_lowercase()));continue;
+        }
+        if bytes[i]>=0x80{
+            let character=sql[i..].chars().next().expect("valid UTF-8 boundary");
+            i+=character.len_utf8();
+            if !character.is_whitespace(){tokens.push(SqlToken::Symbol(b'?'));}
+            continue;
+        }
+        tokens.push(SqlToken::Symbol(bytes[i]));i+=1;
+    }
+    tokens
+}
+fn word_is(tokens:&[SqlToken],index:usize,word:&str)->bool{matches!(tokens.get(index),Some(SqlToken::Word(value))if value==word)}
+fn matching_paren(tokens:&[SqlToken],open:usize,end:usize)->Option<usize>{
+    if !matches!(tokens.get(open),Some(SqlToken::Symbol(b'('))){return None;}let mut depth=0;
+    for(index,token)in tokens.iter().enumerate().take(end).skip(open){match token{SqlToken::Symbol(b'(')=>depth+=1,SqlToken::Symbol(b')')=>{depth-=1;if depth==0{return Some(index);}},_=>{}}}None
+}
+fn modifying_keyword(keyword:&str)->bool{matches!(keyword,"insert"|"update"|"delete"|"merge")}
+fn statement_keyword(tokens:&[SqlToken],start:usize,end:usize)->Option<String>{
+    if word_is(tokens,start,"with"){let(_,main)=parse_with_clause(tokens,start,end)?;tokens.get(main).and_then(|token|if let SqlToken::Word(word)=token{Some(word.clone())}else{None})}
+    else{tokens.get(start).and_then(|token|if let SqlToken::Word(word)=token{Some(word.clone())}else{None})}
+}
+fn nested_modifying_cte(tokens:&[SqlToken],start:usize,end:usize)->bool{
+    (start..end).any(|index|word_is(tokens,index,"with")&&parse_with_clause(tokens,index,end).is_some_and(|(changed,_)|changed))
+}
+fn identifier(tokens:&[SqlToken],index:usize)->bool{matches!(tokens.get(index),Some(SqlToken::Word(_)|SqlToken::QuotedIdentifier))}
+fn cycle_value_end(tokens:&[SqlToken],start:usize,end:usize,terminators:&[&str])->Option<usize>{
+    let mut index=start;let mut depth=0usize;
+    while index<end {
+        if depth==0&&terminators.iter().any(|word|word_is(tokens,index,word)){break;}
+        if word_is(tokens,index,"with")&&nested_modifying_cte(tokens,index,end){return None;}
+        match tokens.get(index){
+            Some(SqlToken::Symbol(b'('))=>depth+=1,
+            Some(SqlToken::Symbol(b')'))=>{if depth==0{return None;}depth-=1;},
+            _=>{}
+        }
+        index+=1;
+    }
+    if index==start||depth!=0{None}else{Some(index)}
+}
+fn skip_search_cycle(tokens:&[SqlToken],start:usize,end:usize)->Option<usize>{
+    let mut index=start;
+    loop{
+        if word_is(tokens,index,"search"){
+            index+=1;if !(word_is(tokens,index,"breadth")||word_is(tokens,index,"depth")){return None;}index+=1;
+            if !word_is(tokens,index,"first"){return None;}index+=1;if !word_is(tokens,index,"by"){return None;}index+=1;
+            let mut columns=0;while index<end&&!word_is(tokens,index,"set"){if !identifier(tokens,index){return None;}columns+=1;index+=1;if matches!(tokens.get(index),Some(SqlToken::Symbol(b','))){index+=1;}}
+            if columns==0||!word_is(tokens,index,"set"){return None;}index+=1;if !identifier(tokens,index){return None;}index+=1;
+        }else if word_is(tokens,index,"cycle"){
+            index+=1;let mut columns=0;while index<end&&!word_is(tokens,index,"set"){if !identifier(tokens,index){return None;}columns+=1;index+=1;if matches!(tokens.get(index),Some(SqlToken::Symbol(b','))){index+=1;}}
+            if columns==0||!word_is(tokens,index,"set"){return None;}index+=1;if !identifier(tokens,index){return None;}index+=1;
+            if word_is(tokens,index,"to"){
+                index+=1;index=cycle_value_end(tokens,index,end,&["default","using"])?;
+                if !word_is(tokens,index,"default"){return None;}index+=1;index=cycle_value_end(tokens,index,end,&["using"])?;
+            }
+            if !word_is(tokens,index,"using"){return None;}index+=1;if !identifier(tokens,index){return None;}index+=1;
+        }else{break;}
+    }
+    Some(index)
+}
+/// Return whether a WITH list contains data-modifying CTEs and the index of its outer statement.
+fn parse_with_clause(tokens:&[SqlToken],start:usize,end:usize)->Option<(bool,usize)>{
+    if !word_is(tokens,start,"with"){return None;}let mut index=start+1;if word_is(tokens,index,"recursive"){index+=1;}let mut changed=false;
+    loop{
+        if !matches!(tokens.get(index),Some(SqlToken::Word(_)|SqlToken::QuotedIdentifier)){return None;}index+=1;
+        if matches!(tokens.get(index),Some(SqlToken::Symbol(b'('))){index=matching_paren(tokens,index,end)?+1;}
+        if !word_is(tokens,index,"as"){return None;}index+=1;
+        if word_is(tokens,index,"not"){index+=1;if !word_is(tokens,index,"materialized"){return None;}index+=1;}
+        else if word_is(tokens,index,"materialized"){index+=1;}
+        if !matches!(tokens.get(index),Some(SqlToken::Symbol(b'('))){return None;}let close=matching_paren(tokens,index,end)?;
+        let body=index+1;let body_command=statement_keyword(tokens,body,close);
+        changed|=body_command.as_deref().is_some_and(modifying_keyword)||nested_modifying_cte(tokens,body,close);
+        index=close+1;
+        index=skip_search_cycle(tokens,index,end)?;
+        if matches!(tokens.get(index),Some(SqlToken::Symbol(b','))){index+=1;continue;}
+        return Some((changed,index));
+    }
+}
+/// A data-changing CTE has no single affected-row count in the PostgreSQL query protocol:
+/// the command tag reports only the outer statement while RETURNING rows report only its result.
+fn with_query_info(sql:&str)->Option<(bool,String)>{
+    let tokens=sql_tokens(sql);let(changed,main)=parse_with_clause(&tokens,0,tokens.len())?;
+    let keyword=tokens.get(main).and_then(|token|if let SqlToken::Word(word)=token{Some(word.clone())})?;Some((changed,keyword))
+}
+fn validate_read_query(sql:&str)->DriverResult<()> {
+    let tokens=sql_tokens(sql);let first=tokens.first().and_then(|token|if let SqlToken::Word(word)=token{Some(word.as_str())}else{None}).unwrap_or("");
+    let command=if first=="with"{
+        let(changed,command)=with_query_info(sql).ok_or_else(||DriverError::unsupported("无法确认WITH查询的只读范围"))?;
+        if changed||modifying_keyword(&command){return Err(DriverError::unsupported("只读查询接口拒绝执行会修改数据的CTE或WITH语句，请使用executeStatement"));}command
+    }else{first.to_string()};
+    if !["select","values","table"].contains(&command.as_str()){return Err(DriverError::unsupported("分页查询只接受单条查询语句"));}
+    Ok(())
+}
 fn snapshot_page(columns:&[Value],rows:&[Row],offset:usize,limit:usize)->DriverResult<Value>{
     let(start,end,has_more)=snapshot_bounds(rows.len(),offset,limit);
     let page:DriverResult<Vec<_>>=rows.iter().enumerate().skip(start).take(end-start).map(|(i,row)|{let cells:DriverResult<Vec<_>>=(0..row.len()).map(|column|cell(row,column,false)).collect();Ok(json!({"index":i,"cells":cells?}))}).collect();
@@ -148,25 +278,31 @@ fn edit_outcome(index:usize,sql:&str,insert:bool,result:DriverResult<u64>)->(u64
         Err(e)=>(0,json!({"index":index,"affected":0,"error":e.message,"sql":sql}),true)
     }
 }
-pub struct PostgresDriver {client:Client,cursors:HashMap<String,Cursor>,sequence:u64,active:bool,pending:u64,transaction_failed:bool,statement_recovered:bool,import_active:bool,import_failed:bool,import_next:u64,import_target:Option<String>,running:Arc<AtomicBool>,cancel:CancelHandle,_tunnel:Option<SshTunnel>}
+pub struct PostgresDriver {client:Client,cursors:HashMap<String,Cursor>,sequence:u64,active:bool,pending:u64,pending_known:bool,transaction_failed:bool,statement_recovered:bool,import_active:bool,import_failed:bool,import_next:u64,import_target:Option<String>,running:Arc<AtomicBool>,cancel:CancelHandle,_tunnel:Option<SshTunnel>}
 
 pub fn connect(config:&ConnectionConfig,secrets:&SecretMap)->DriverResult<Box<dyn Driver>>{
-    let host=n::option(config,"host","127.0.0.1");let port=n::port(config,"port",5432)?;
-    let database=n::option(config,"database","");if database.is_empty(){return Err(DriverError::invalid("缺少数据库名"));}
+    let host=n::option_checked(config,"host","127.0.0.1")?;let port=n::port(config,"port",5432)?;
+    let database=n::option_checked(config,"database","")?;if database.is_empty(){return Err(DriverError::invalid("缺少数据库名"));}
     let mode=tls::mode(config,true)?;
+    // Validate TLS policy and its explicit trust boundary before opening an SSH
+    // tunnel or database socket. A malformed/missing CA must have no network side effect.
+    let tls_connector=if mode==TlsMode::Disable{None}else{Some(tls::connector(config,mode)?)};
     let tunnel=tunnel::open(config,secrets,&host,port)?;
-    let mut cfg=Config::new();cfg.host(&host).port(tunnel.as_ref().map(|t|t.port).unwrap_or(port)).dbname(&database).user(&n::option(config,"user","postgres")).connect_timeout(n::timeout());
+    let user=n::option_checked(config,"user","postgres")?;let mut cfg=Config::new();cfg.host(&host).port(tunnel.as_ref().map(|t|t.port).unwrap_or(port)).dbname(&database).user(&user).connect_timeout(n::timeout());
     if let Some(p)=secrets.get("dbPassword").and_then(Value::as_str){cfg.password(p);}
     if tunnel.is_some(){cfg.hostaddr(std::net::Ipv4Addr::LOCALHOST.into());}
     let mut client=if mode==TlsMode::Disable{cfg.ssl_mode(postgres::config::SslMode::Disable).connect(NoTls).map_err(error)?}
-        else{cfg.ssl_mode(if mode==TlsMode::Prefer{postgres::config::SslMode::Prefer}else{postgres::config::SslMode::Require}).connect(MakeTlsConnector::new(tls::connector(config,mode)?)).map_err(error)?};
+        else{cfg.ssl_mode(postgres::config::SslMode::Require).connect(MakeTlsConnector::new(tls_connector.clone().ok_or_else(||DriverError::new("internal","TLS连接器状态无效"))?)).map_err(error)?};
     client.simple_query("SELECT 1").map_err(error)?;
-    let token=client.cancel_token();let connector=if mode==TlsMode::Disable{None}else{Some(tls::connector(config,mode)?)};
+    let token=client.cancel_token();let connector=tls_connector;
     let running=Arc::new(AtomicBool::new(false));let flag=running.clone();
     let cancel:CancelHandle=Arc::new(move||{if !flag.load(Ordering::SeqCst){return Ok(false);}if let Some(tls)=&connector{token.cancel_query(MakeTlsConnector::new(tls.clone())).map_err(error)?;}else{token.cancel_query(NoTls).map_err(error)?;}Ok(true)});
-    Ok(Box::new(PostgresDriver{client,cursors:HashMap::new(),sequence:0,active:false,pending:0,transaction_failed:false,statement_recovered:false,import_active:false,import_failed:false,import_next:0,import_target:None,running,cancel,_tunnel:tunnel}))
+    Ok(Box::new(PostgresDriver{client,cursors:HashMap::new(),sequence:0,active:false,pending:0,pending_known:true,transaction_failed:false,statement_recovered:false,import_active:false,import_failed:false,import_next:0,import_target:None,running,cancel,_tunnel:tunnel}))
 }
 impl PostgresDriver {
+    fn transaction_state(&self)->Value{
+        json!({"active":self.active,"pendingAffected":self.pending,"pendingKnown":self.pending_known,"dirty":self.active&&(!self.pending_known||self.pending>0)})
+    }
     fn query(&mut self,sql:&str,values:&[Value])->DriverResult<Vec<Row>>{
         let args=params(values);self.running.store(true,Ordering::SeqCst);let result=self.client.query(sql,&refs(&args)).map_err(error);self.running.store(false,Ordering::SeqCst);result
     }
@@ -220,8 +356,9 @@ impl PostgresDriver {
             Ok((json!({"columns":columns,"offset":offset,"returned":output.len(),"rows":output,"hasMore":has_more}),snapshot))
         })();self.running.store(false,Ordering::SeqCst);result
     }
-    fn begin(&mut self)->DriverResult<()>{if !self.active{self.execute("BEGIN",&[])?;self.active=true;self.pending=0;}Ok(())}
+    fn begin(&mut self)->DriverResult<()>{if !self.active{self.execute("BEGIN",&[])?;self.active=true;self.pending=0;self.pending_known=true;}Ok(())}
     fn page(&mut self,sql:&str,values:&[Value],offset:usize,limit:usize)->DriverResult<Value>{
+        validate_read_query(sql)?;
         let stmt=self.client.prepare(sql).map_err(error)?;
         let columns:Vec<_>=stmt.columns().iter().map(|c|json!({"name":c.name(),"type":match *c.type_(){Type::BOOL=>"boolean",Type::INT2|Type::INT4=>"integer",Type::FLOAT4|Type::FLOAT8=>"real",Type::BYTEA=>"blob",_=>"text"}})).collect();
         let paged=format!("SELECT * FROM ({sql}) AS dbstudio_page LIMIT {} OFFSET {offset}",limit+1);
@@ -233,8 +370,7 @@ impl PostgresDriver {
     }
     fn run_query(&mut self,sql:&str,options:&Value)->DriverResult<Value>{
         let started=Instant::now();let(sql,values)=n::bind_named(sql,options,true)?;
-        let first=sql.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-        if !["select","with","values","table"].contains(&first.as_str()){return Err(DriverError::unsupported("分页查询只接受单条查询语句"));}
+        validate_read_query(&sql)?;
         let(offset,limit)=n::page_options(options);let keep=options.get("keepCursor").and_then(Value::as_bool)!=Some(false);
         let(count,retained)=snapshot_usage(&self.cursors);
         // One execution feeds both the first page and the bounded read snapshot. A first page that
@@ -347,7 +483,7 @@ impl Driver for PostgresDriver {
     fn dialect_id(&self)->&str{"postgresql"}
     fn capabilities(&self)->Value{json!({"hasCatalog":true,"hasSchema":true,"supportsServerPagination":true,"supportsCancel":true,"supportsInlineEdit":true,"metadata":{"foreignKeys":true,"indexes":true,"uniqueConstraints":true,"checkConstraints":true,"triggers":true}})}
     fn cancel_handle(&self)->CancelHandle{self.cancel.clone()}
-    fn disconnect(&mut self)->DriverResult<()>{self.cursors.clear();if self.active{self.execute("ROLLBACK",&[])?;self.active=false;self.pending=0;}self.transaction_failed=false;self.import_active=false;self.import_failed=false;self.import_next=0;self.import_target=None;Ok(())}
+    fn disconnect(&mut self)->DriverResult<()>{self.cursors.clear();if self.active{self.execute("ROLLBACK",&[])?;self.active=false;self.pending=0;self.pending_known=true;}self.transaction_failed=false;self.import_active=false;self.import_failed=false;self.import_next=0;self.import_target=None;Ok(())}
     fn call(&mut self,method:&str,args:Vec<Value>)->DriverResult<Value>{
         if self.transaction_failed&&!["transactionState","commitTransaction","rollbackTransaction","cancelQuery"].contains(&method){return Err(DriverError::new("transaction-failed","PostgreSQL事务已失败，必须先回滚"));}
         self.statement_recovered=false;
@@ -387,15 +523,20 @@ impl PostgresDriver {
             "executeStatement"=>{
                 let original=string_argument(&args,0,"sql")?;let options=args.get(1).unwrap_or(&Value::Null);let(sql,values)=n::bind_named(original,options,true)?;let started=Instant::now();let stmt=self.client.prepare(&sql).map_err(error)?;
                 if !stmt.columns().is_empty(){
-                    let keyword=sql.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-                    // WITH may contain data-changing CTEs. Execute original SQL once, never through a paging wrapper.
-                    if ["insert","update","delete","merge","with"].contains(&keyword.as_str()){
+                    let keyword=sql_tokens(&sql).first().and_then(|token|if let SqlToken::Word(word)=token{Some(word.clone())}else{None}).unwrap_or_default();
+                    // Only data-changing statements need the original execution plus RETURNING
+                    // snapshot. A read-only WITH must stay on the ordinary query path so it
+                    // cannot be mistaken for uncommitted writes or add returned rows to pending.
+                    let(data_changing_cte,with_command)=if keyword=="with"{with_query_info(&sql).unwrap_or((true,String::new()))}else{(false,String::new())};
+                    let with_statement_write=keyword=="with"&&modifying_keyword(&with_command);
+                    if ["insert","update","delete","merge"].contains(&keyword.as_str())||data_changing_cte||with_statement_write{
                         let keep=options.get("keepCursor").and_then(Value::as_bool)!=Some(false);
                         let(count,retained)=snapshot_usage(&self.cursors);
                         if keep{snapshot_retention(count,retained,0)?;}
                         self.begin()?;let(rows,bytes)=self.query_snapshot(&sql,&values,if keep{Some((count,retained))}else{None})?;
                         let columns:Vec<_>=stmt.columns().iter().map(|c|json!({"name":c.name(),"type":match *c.type_(){Type::BOOL=>"boolean",Type::INT2|Type::INT4=>"integer",Type::FLOAT4|Type::FLOAT8=>"real",Type::BYTEA=>"blob",_=>"text"}})).collect();
-                        if keyword!="with"{self.pending+=rows.len()as u64;}
+                    if data_changing_cte || with_statement_write { self.pending_known = false; }
+                    else { self.pending += rows.len() as u64; }
                         let(offset,limit)=n::page_options(options);let mut result=snapshot_page(&columns,&rows,offset,limit)?;
                         result["cursorId"]=if !keep{Value::Null}else{self.sequence+=1;let id=format!("pg-cur-{}",self.sequence);self.cursors.insert(id.clone(),Cursor{sql:sql.clone(),values,snapshot:Some(Snapshot{columns,rows,bytes})});json!(id)};
                         result["executedSql"]=json!(sql);result["elapsedMs"]=json!(started.elapsed().as_millis()as u64);
@@ -403,18 +544,28 @@ impl PostgresDriver {
                     }
                     return Ok(json!({"kind":"rows","result":self.run_query(original,options)?}));
                 }
-                let keyword=sql.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-                if ["begin","start","commit","rollback","abort","savepoint","release","end"].contains(&keyword.as_str()) || (keyword == "prepare" && sql.split_whitespace().nth(1).is_some_and(|word| word.eq_ignore_ascii_case("transaction"))){return Err(DriverError::unsupported("请使用事务API控制事务"));}
+                let tokens=sql_tokens(&sql);
+                let keyword=tokens.first().and_then(|token|if let SqlToken::Word(word)=token{Some(word.clone())}else{None}).unwrap_or_default();
+                if ["begin","start","commit","rollback","abort","savepoint","release","end"].contains(&keyword.as_str()) || (keyword == "prepare" && word_is(&tokens,1,"transaction")){return Err(DriverError::unsupported("请使用事务API控制事务"));}
                 let ddl=["create","drop","alter","truncate","comment","grant","revoke"].contains(&keyword.as_str());
-                if !ddl{self.begin()?;}let affected=self.execute(&sql,&values)?;if !ddl{self.pending+=affected;}
-                Ok(if ddl{json!({"kind":"ddl","summary":"SQL已执行","affected":affected,"committed":!self.active,"executedSql":sql,"elapsedMs":started.elapsed().as_millis()as u64})}else{json!({"kind":"affected","affected":affected,"inTransaction":self.active,"transactionState":n::transaction_state(self.active,self.pending),"executedSql":sql,"elapsedMs":started.elapsed().as_millis()as u64})})
+                // PostgreSQL's command tag for a data-changing CTE only describes the outer command;
+                // keep the existing numeric field conservative and expose the count as unknown.
+                let(data_changing_cte,with_command)=if keyword=="with"{with_query_info(&sql).unwrap_or((true,String::new()))}else{(false,String::new())};
+                let with_statement_write=keyword=="with"&&modifying_keyword(&with_command);
+                if !ddl { self.begin()?; }
+                let affected = self.execute(&sql, &values)?;
+                if !ddl {
+                    if data_changing_cte || with_statement_write { self.pending_known = false; }
+                    else { self.pending += affected; }
+                }
+                Ok(if ddl{json!({"kind":"ddl","summary":"SQL已执行","affected":affected,"committed":!self.active,"executedSql":sql,"elapsedMs":started.elapsed().as_millis()as u64})}else{json!({"kind":"affected","affected":affected,"inTransaction":self.active,"transactionState":self.transaction_state(),"executedSql":sql,"elapsedMs":started.elapsed().as_millis()as u64})})
             },
-            "transactionState"=>Ok(n::transaction_state(self.active,self.pending)),
+            "transactionState"=>Ok(self.transaction_state()),
             "commitTransaction"|"rollbackTransaction"=>{
                 if method=="commitTransaction"&&self.transaction_failed{return Err(DriverError::new("transaction-failed","PostgreSQL事务已失败，不能提交；请回滚"));}
                 if method=="commitTransaction"&&self.import_failed{return Err(DriverError::invalid("导入失败后禁止提交，必须回滚"));}
-                if self.active{self.execute(if method=="commitTransaction"{"COMMIT"}else{"ROLLBACK"},&[])?;self.active=false;self.pending=0;}
-                self.transaction_failed=false;self.import_active=false;self.import_failed=false;self.import_next=0;self.import_target=None;Ok(n::transaction_state(self.active,self.pending))
+                if self.active{self.execute(if method=="commitTransaction"{"COMMIT"}else{"ROLLBACK"},&[])?;self.active=false;self.pending=0;self.pending_known=true;}
+                self.transaction_failed=false;self.import_active=false;self.import_failed=false;self.import_next=0;self.import_target=None;Ok(self.transaction_state())
             },
             "importBatch"=>{let result=self.import_batch(string_argument(&args,0,"tableId")?,args.get(1).ok_or_else(||DriverError::invalid("缺少导入批次"))?);if result.is_err()&&self.import_active{self.import_failed=true;}result},
             "resolveTransferSource"=>n::transfer_source(string_argument(&args,0,"nodeId")?,false),
@@ -442,6 +593,38 @@ mod tests{
     fn number(value:i64)->Value{json!({"kind":"number","value":value})}
     fn text(value:&str)->Value{json!({"kind":"text","text":value})}
     fn retained(bytes:usize)->Cursor{Cursor{sql:String::new(),values:vec![],snapshot:Some(Snapshot{columns:vec![],rows:Vec::new(),bytes})}}
+    #[test]
+    fn sql_lexer_advances_over_non_ascii_symbols_without_panicking(){
+        assert_eq!(sql_tokens("SELECT ☃").first(),Some(&SqlToken::Word("select".into())));
+        assert!(validate_read_query("WITH café AS (SELECT 1) SELECT * FROM café").is_ok());
+        let decomposed = "cafe\u{301}";
+        assert!(validate_read_query(&format!("WITH {decomposed} AS (SELECT 1) SELECT * FROM {decomposed}")).is_ok());
+    }
+    #[test]
+    fn read_query_validation_rejects_data_changing_ctes_but_allows_read_only_ctes(){
+        for sql in [
+            "WITH changed AS (INSERT INTO target DEFAULT VALUES RETURNING id) SELECT * FROM changed",
+            "WITH RECURSIVE changed AS (UPDATE target SET value=1 RETURNING id) SELECT * FROM changed",
+            "WITH changed AS (SELECT 1), nested AS (WITH changed_again AS (DELETE FROM target RETURNING id) SELECT * FROM changed_again) SELECT * FROM nested",
+            "WITH changed AS (SELECT 1) UPDATE target SET value=2",
+            "WITH RECURSIVE values_only(n) AS (SELECT 1) CYCLE n SET is_cycle TO 1 USING path SELECT * FROM values_only",
+            "WITH RECURSIVE values_only(n) AS (SELECT 1) CYCLE n SET is_cycle DEFAULT 0 USING path SELECT * FROM values_only",
+        ] { assert_eq!(validate_read_query(sql).unwrap_err().code,"unsupported", "{sql}"); }
+        for sql in [
+            "WITH values_only AS (SELECT 'UPDATE' AS marker) SELECT * FROM values_only",
+            "WITH values_only AS (SELECT $$DELETE FROM target$$ AS marker) SELECT * FROM values_only",
+            "WITH \"update\" AS (SELECT 1) SELECT * FROM \"update\"",
+            "WITH values_only AS (SELECT 1 /* DELETE FROM target */) SELECT * FROM values_only",
+            "WITH RECURSIVE values_only(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM values_only WHERE n<3) SELECT * FROM values_only",
+            "WITH RECURSIVE values_only(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM values_only WHERE n<3) CYCLE n SET is_cycle TO 1 DEFAULT 0 USING path SELECT * FROM values_only",
+            "WITH RECURSIVE values_only(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM values_only WHERE n<3) CYCLE n SET is_cycle TO -1 DEFAULT 0.0 USING path SELECT * FROM values_only",
+            "WITH RECURSIVE values_only(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM values_only WHERE n<3) CYCLE n SET is_cycle TO 1 + 1 DEFAULT COALESCE(0, 0) USING path SELECT * FROM values_only",
+            "WITH RECURSIVE values_only(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM values_only WHERE n<3) CYCLE n SET is_cycle USING path SELECT * FROM values_only",
+            "WITH RECURSIVE values_only(n) AS (SELECT 1) SEARCH DEPTH FIRST BY n SET ordercol SELECT * FROM values_only",
+            "WITH café AS (SELECT 1) SELECT * FROM café",
+        ] { assert!(validate_read_query(sql).is_ok(), "{sql}"); }
+        assert_eq!(validate_read_query("WITH broken AS SELECT 1").unwrap_err().code,"unsupported");
+    }
     #[test]
     fn snapshot_retention_enforces_connection_budget_and_release(){
         let mut cursors=HashMap::new();assert_eq!(snapshot_usage(&cursors),(0,0));

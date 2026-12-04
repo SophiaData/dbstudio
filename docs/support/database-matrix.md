@@ -5,7 +5,7 @@
 判断依据分两类，文中分别标注：
 
 - **驱动声明**：来自代码里的静态能力声明（`DriverCapabilities`），是驱动接入时给出的。
-- **验证条目**：`scripts/verify-manifest.mjs` 里的测试 id。标了条目编号的，表示这条能力有自动化测试覆盖，可以用 `pnpm run <测试名>` 单独跑。
+- **验证条目**：`scripts/verify-manifest.mjs` 里的测试 id。它标记对应自动化覆盖范围；所有测试只通过 GitHub Actions workflow 执行，不能据此推断当前分支已有通过证据。
 
 > 说明：本表只描述**当前版本**。MySQL / MariaDB 已支持连接、元数据、查询、写入、传输、比较、DDL 与 SSL/SSH；已知边界（版本要求、部分索引、DDL 隐式提交）见文末。
 
@@ -22,7 +22,7 @@
 | SQL 查询 | ✅ | ✅ | ❌ | ❌ | ✅ |
 | 多语句脚本 | ✅ | ✅ | ❌ | ❌ | ✅ |
 | 参数绑定 | ✅ | ✅ | ❌ | ❌ | ✅（`?` 占位符） |
-| 执行计划（EXPLAIN） | ✅ | ✅ | ❌ | ❌ | ✅ |
+| 执行计划（EXPLAIN） | ✅ | ✅ | ❌ | ❌ | ✅（单条无绑定 SELECT） |
 | 取消执行中的查询 | ❌ 驱动限制 | ✅ | ❌ | ❌ | ✅（KILL QUERY） |
 | 服务端分页 | ✅ | ✅ | ❌ | ❌ | ✅ |
 | 网格在线编辑 | ✅ | ✅ | ❌ 只读 | ❌ 只读 | ✅ |
@@ -43,8 +43,8 @@
 | 新建数据库 | — | — | — | — | ✅ |
 | 分批导出（内存有界） | ✅ | ✅ | ❌ | ❌ | ✅ |
 | CSV 导入 | ✅ | ✅ | ❌ | ❌ | ✅（importBatch，端到端 GUI 待补测） |
-| SSL/TLS | — | ✅ | ✅ | ✅ | ✅（disable / require / verify-ca / verify-full） |
-| SSH 隧道 | — | ✅ | ❌ | ❌ | ✅ |
+| SSL/TLS | — | ✅ | ✅ | ✅ | ✅ 直连（disable / require / verify-ca / verify-full；MySQL 自定义 CA 与系统 roots 合并）；SSH 隧道下 verify-full 明确拒绝 |
+| SSH 隧道 | — | ✅ | ❌ | ❌ | ✅（显式主机指纹；SSH 隧道下 MySQL verify-full 当前为安全边界，不支持） |
 
 「—」表示该数据库没有这个概念（例如 Redis 没有表结构），不是"不支持"。
 
@@ -88,7 +88,7 @@
 | 数据比较 | ✅ | | `test:data-compare` |
 | 分批导出 | ✅ | 内存有界，但**非时间点快照** | `test:transfer-task`、`test:transfer-wizard` |
 | CSV 导入 | ✅ | 导入失败按事务回滚 | `test:import-task`、`test:import-pg-transaction-state` |
-| SSL/TLS | ✅ | 不做 `sslmode` 透传，显式校验证书 | `test:postgres-ssl` |
+| SSL/TLS | ✅ | `disable` / `require` / `verify-ca` / `verify-full`；默认 `require`，拒绝会回退明文的 `allow` / `prefer`；verify 模式显式校验证书，verify-full 另校验主机名 | `test:postgres-ssl` |
 | SSH 隧道 | ✅ | 主机指纹不做 TOFU | `test:ssh-tunnel` |
 
 ## Redis
@@ -157,25 +157,22 @@
 
 已支持：
 - 连接、`database` 作为命名空间层的目录浏览；表 / 视图 / 列的主键、索引、外键（含 ON UPDATE / ON DELETE）、唯一约束、CHECK 约束、触发器；
-- 分页查询、任意语句执行（DDL/DML 走影响行数）、EXPLAIN、取消（`KILL QUERY`）；
+- 分页查询、受支持 SQL 语句执行（DDL/DML 走影响行数）、EXPLAIN（仅单条无绑定 `SELECT`；不支持 `ANALYZE`）、取消（`KILL QUERY`）；
 - **参数绑定**（`?` 占位符，注入防护走参数化）；
 - **网格在线编辑**（主键定位的 UPDATE）、**插入 / 删除行**、**事务**（提交/回滚/状态）；
 - **完整值读取**（不截断）、**分批导出**（CSV / JSON / JSONL / SQL INSERT）、**CSV 批量导入**（`importBatch`）；
 - **结构比较**（表 / 视图 / 存储过程与函数，生成反引号限定的同步 SQL）、**数据比较**（跳过二进制列）；
 - **DDL 结构编辑**（建表/删表/建视图/删视图/重命名表）；
-- **SSL/TLS**（disable / require / verify-ca / verify-full）与 **SSH 隧道**（与 PostgreSQL 共用同一套主机指纹确认，不做 TOFU）。
+- **SSL/TLS**（直连支持 `disable / require / verify-ca / verify-full`；通过 SSH 隧道时 `verify-full` 明确拒绝，避免将本地转发端点用于 hostname 校验）与 **SSH 隧道**（与 PostgreSQL 共用同一套主机指纹确认，不做 TOFU；MySQL 隧道连接不会因无法安全保留原始 TLS server name 而降级）。
 
 已知边界（界面对应操作会明确拒绝或给出告警，不会静默降级）：
 - CHECK 约束读取需要 MySQL 8.0.16+ 或 MariaDB 10.2+；更早版本该项显示为"未知"而不是"没有"；
 - MySQL 本身不支持部分索引（`CREATE INDEX ... WHERE`），结构比较不会为带条件的索引生成语句；
 - DDL 会隐式提交事务：存在未提交编辑时，DDL 操作会被拒绝，需先提交或回滚；
 - 数据比较跳过 BLOB/BINARY 等二进制列，并在结果里列出被跳过的列；
+- `CALL` 与存储过程多结果集尚未支持；「打开 SQL 文件」只读入编辑器，不自动执行，审阅后需显式执行；
 - SQL 窗口里手写的 `BEGIN/COMMIT` 不由驱动的事务跟踪覆盖；事务工具栏与网格编辑走专用的 commit/rollback 方法。
 
-验证条目：`test:mysql-contract`（真实 MySQL 8 容器，83 项：连接、目录、表结构、分页、
-执行、EXPLAIN、表名限定、参数绑定、CHECK/触发器、视图/例程、结构/数据比较、DDL、
-写入/事务/回滚、完整值、导出、CSV 导入、TLS；设置 `MYSQL_SSL_CA` 后追加 verify-ca，
-设置 `MYSQL_SSH_*` 后追加 SSH 隧道）。
+CI 验收：通过 GitHub Actions `native-verify` workflow 的 `scope: databases` 执行；`scripts/native-database-fixture.mjs` 建立合成 MySQL 8 与 PostgreSQL fixtures，并要求每条指定 Rust integration test 实际运行且不得 ignored。数据库 suite 状态行显示在该 Actions step log；上传的 `native-secure-status` artifact 仅覆盖 Redis/Kafka secure fixture，不能替代数据库 step 的结果。
 
-> CSV 导入的适配器与主进程链路已由 `test:mysql-contract` 覆盖（importBatch 端到端），
-> GUI 向导层级的 MySQL 导入仍待补一条真库 GUI 用例。
+> MySQL `network_live` fixture 覆盖 native `importBatch` 事务路径；当前该数据库 workflow 不等同于桌面 CSV 导入向导的真实 UI 验收，需单独补入受控的 CI UI 用例。

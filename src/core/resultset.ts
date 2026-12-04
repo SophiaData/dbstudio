@@ -229,8 +229,12 @@ export type StatementResult =
 /** 事务状态。UI 用它决定「应用」按钮是否可用、要不要提示未提交改动。 */
 export interface TransactionState {
   readonly active: boolean
-  /** 已在本事务中累计影响的行数，供 UI 提示。 */
+  /** 已在本事务中累计影响的行数；驱动无法精确统计时保持为保守下界。 */
   readonly pendingAffected: number
+  /** PostgreSQL data-changing CTE 等无法从协议精确计数时为 false。 */
+  readonly pendingKnown?: boolean
+  /** 是否存在需要用户处理的事务改动；未知计数时仍为 true。 */
+  readonly dirty?: boolean
 }
 
 /**

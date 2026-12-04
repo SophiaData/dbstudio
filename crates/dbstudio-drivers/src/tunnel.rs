@@ -1,6 +1,6 @@
 //! Native SSH channel forwarding. Host identity must be pinned before authentication.
 use dbstudio_protocol::{ConnectionConfig, DriverError, DriverResult, SecretMap};
-use crate::network::{option, port, timeout};
+use crate::network::{port, timeout};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest,Sha256};
 use std::{io::{self,Read,Write},net::{Shutdown,TcpListener,TcpStream,ToSocketAddrs},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},thread,time::{Duration,Instant}};
@@ -13,6 +13,16 @@ const SHUTDOWN_FLUSH: Duration = Duration::from_secs(1);
 pub struct SshTunnel { pub port:u16, stop:Arc<AtomicBool>, worker:Option<thread::JoinHandle<()>> }
 impl Drop for SshTunnel {fn drop(&mut self){self.stop.store(true,Ordering::Relaxed);if let Some(worker)=self.worker.take(){let _=worker.join();}}}
 fn failed()->DriverError{DriverError::new("connection_failed","SSH隧道连接失败")}
+
+fn configured_string(config:&ConnectionConfig,key:&str,label:&str)->DriverResult<Option<String>>{
+    match config.options.get(key){
+        None=>Ok(None),
+        Some(serde_json::Value::String(value)) if value.is_empty()=>Ok(None),
+        Some(serde_json::Value::String(value))=>Ok(Some(value.clone())),
+        Some(_)=>Err(DriverError::invalid(format!("{label}必须是字符串"))),
+    }
+}
+pub fn configured_host(config:&ConnectionConfig)->DriverResult<Option<String>>{configured_string(config,"sshHost","SSH主机")}
 
 /// One end of a forwarded stream. Reads and writes are non-blocking; `WouldBlock`
 /// means "not ready yet" and is never treated as EOF.
@@ -135,8 +145,8 @@ fn pump<L: TunnelEnd, C: TunnelEnd>(local: &mut L, channel: &mut C, done: &Atomi
 }
 
 pub fn open(config:&ConnectionConfig,secrets:&SecretMap,target:&str,target_port:u16)->DriverResult<Option<SshTunnel>>{
-    let host=option(config,"sshHost","");if host.is_empty(){return Ok(None);}
-    let pinned=option(config,"sshHostKeySha256","");
+    let Some(host)=configured_host(config)? else{return Ok(None);};
+    let pinned=configured_string(config,"sshHostKeySha256","SSH主机指纹")?.unwrap_or_default();
     if pinned.is_empty(){return Err(DriverError::new("ssh_host_key_required","SSH连接需要显式SHA256主机指纹"));}
     let address=(host.as_str(),port(config,"sshPort",22)?).to_socket_addrs().map_err(|_|failed())?.next().ok_or_else(failed)?;
     let tcp=TcpStream::connect_timeout(&address,timeout()).map_err(|_|failed())?;
@@ -146,8 +156,8 @@ pub fn open(config:&ConnectionConfig,secrets:&SecretMap,target:&str,target_port:
     let (key,_)=session.host_key().ok_or_else(failed)?;
     let fingerprint=format!("SHA256:{}",STANDARD.encode(Sha256::digest(key)).trim_end_matches('='));
     if fingerprint!=pinned {return Err(DriverError::new("ssh_host_key_mismatch","SSH主机指纹不匹配"));}
-    let user=option(config,"sshUser","");if user.is_empty(){return Err(DriverError::invalid("缺少SSH用户名"));}
-    let key_file=option(config,"sshPrivateKey","");
+    let user=configured_string(config,"sshUser","SSH用户名")?.unwrap_or_default();if user.is_empty(){return Err(DriverError::invalid("缺少SSH用户名"));}
+    let key_file=configured_string(config,"sshPrivateKey","SSH私钥路径")?.unwrap_or_default();
     if !key_file.is_empty(){let pass=secrets.get("sshPassphrase").and_then(serde_json::Value::as_str);session.userauth_pubkey_file(&user,None,std::path::Path::new(&key_file),pass).map_err(|_|failed())?;}
     else {let password=secrets.get("sshPassword").and_then(serde_json::Value::as_str).ok_or_else(||DriverError::invalid("缺少SSH凭据"))?;session.userauth_password(&user,password).map_err(|_|failed())?;}
     if !session.authenticated(){return Err(failed());}

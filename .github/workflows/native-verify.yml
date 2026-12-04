@@ -10,6 +10,12 @@ on:
         options: [all, databases, sql-security]
         default: all
   workflow_call:
+    inputs:
+      scope:
+        description: 'Full native checks, databases or SQL security diagnosis'
+        required: false
+        type: string
+        default: all
 
 permissions:
   contents: read
@@ -19,6 +25,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  NATIVE_SCOPE: ${{ inputs.scope || 'all' }}
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: '1'
   RUST_TEST_THREADS: '1'
@@ -26,8 +33,23 @@ env:
   ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
 
 jobs:
+  validate-scope:
+    name: Validate native verification scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Reject unknown reusable-workflow scope
+        env:
+          SCOPE: ${{ inputs.scope }}
+        run: |
+          case "$SCOPE" in
+            all|databases|sql-security) ;;
+            *) echo "Unsupported native verification scope: $SCOPE" >&2; exit 1 ;;
+          esac
+
   desktop-macos:
-    if: github.event_name != 'workflow_dispatch' || (inputs.scope != 'databases' && inputs.scope != 'sql-security')
+    needs: validate-scope
+    if: ${{ inputs.scope == 'all' }}
     name: macOS native desktop and production build
     runs-on: macos-15
     timeout-minutes: 120
@@ -84,8 +106,8 @@ jobs:
 
   native-databases:
     name: Dedicated real database and TLS fixtures
-    needs: desktop-macos
-    if: ${{ !cancelled() && (needs.desktop-macos.result == 'success' || (github.event_name == 'workflow_dispatch' && (inputs.scope == 'databases' || inputs.scope == 'sql-security'))) }}
+    needs: [validate-scope, desktop-macos]
+    if: ${{ !cancelled() && needs.validate-scope.result == 'success' && (inputs.scope != 'all' || needs.desktop-macos.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -128,17 +150,130 @@ jobs:
         run: node scripts/grid-page-performance.mjs
       - name: Verify real Redis TLS and Kafka TLS SASL
         if: inputs.scope != 'sql-security'
-        # Sequential with SQL fixtures to bound memory. Never use --prepare-only as a gate.
         # Private backups/, certificates, env files and container logs are not uploaded.
-        run: node scripts/native-secure-fixture.mjs
+        id: secure_fixture
+        run: |
+          umask 077
+          install -d -m 700 "$RUNNER_TEMP/dbstudio-native-secure"
+          node scripts/native-secure-fixture.mjs > "$RUNNER_TEMP/dbstudio-native-secure/secure-raw.json"
+          chmod 600 "$RUNNER_TEMP/dbstudio-native-secure/secure-raw.json"
       - name: Verify real SQL TLS and pinned SSH with independent cancellation
+        # Run SQL diagnostics for every admitted database scope, including sql-security,
+        # but honor workflow cancellation. `always()` would continue after cancellation.
+        if: ${{ !cancelled() && inputs.scope != 'databases' }}
+        id: sql_secure_fixture
         # Includes trusted-CA hostname failures and explicit MySQL SSH verify-full limitation.
-        run: node scripts/native-sql-secure-fixture.mjs
+        run: |
+          umask 077
+          install -d -m 700 "$RUNNER_TEMP/dbstudio-native-secure"
+          node scripts/native-sql-secure-fixture.mjs > "$RUNNER_TEMP/dbstudio-native-secure/sql-raw.json"
+          chmod 600 "$RUNNER_TEMP/dbstudio-native-secure/sql-raw.json"
+      - name: Write public secure-fixture status summary
+        if: always()
+        env:
+          SECURE_OUTCOME: ${{ steps.secure_fixture.outcome }}
+          SQL_OUTCOME: ${{ steps.sql_secure_fixture.outcome }}
+          REQUESTED_SCOPE: ${{ inputs.scope }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+          mkdirSync('out/native-secure', { recursive: true })
+          const readReport = (path) => {
+            try {
+              const text = readFileSync(path, 'utf8').trim()
+              if (!text.startsWith('{') || !text.endsWith('}')) return null
+              const report = JSON.parse(text)
+              if (!report || typeof report !== 'object' || Array.isArray(report)) return null
+              return report
+            } catch { return null }
+          }
+          const expectedSecureChecks = [
+            'private-certificates-and-credentials',
+            'redis-and-kafka-healthy',
+            'verified-tls-handshakes',
+            'dedicated-topic-created',
+            'redis_native_tls_live_readonly',
+            'kafka_native_tls_sasl_live_readonly',
+            'redis-stopped-and-retained',
+            'kafka-stopped-and-retained'
+          ]
+          const expectedSqlChecks = [
+            'private-synthetic-ca-hostkey-and-credentials',
+            'dedicated-pg-mysql-and-pinned-ssh-healthy',
+            'postgresql_native_verify_full_live',
+            'mysql_native_verify_full_live',
+            'postgresql_native_ssh_verify_full_live',
+            'mysql_native_ssh_pinned_live',
+            'pg-tls-stopped-and-retained',
+            'mysql-tls-stopped-and-retained',
+            'mysql-ssh-stopped-and-retained',
+            'ssh-stopped-and-retained',
+            'private-network-inactive-and-retained'
+          ]
+          const secure = readReport(`${process.env.RUNNER_TEMP}/dbstudio-native-secure/secure-raw.json`)
+          const sql = readReport(`${process.env.RUNNER_TEMP}/dbstudio-native-secure/sql-raw.json`)
+          const successfulChecks = (report, requiredChecks = [], requiredFlags = []) =>
+            Array.isArray(report?.checks) && report.checks.length > 0 &&
+            report.checks.every((check) => check && check.result === 'passed') &&
+            requiredChecks.every((name) => report.checks.some((check) => check.name === name && check.result === 'passed')) &&
+            requiredFlags.every((name) => report[name] === true)
+          const status = (report, outcome, requiredChecks = [], requiredFlags = []) => {
+            if (successfulChecks(report, requiredChecks, requiredFlags) && outcome === 'success') return 'passed'
+            if (outcome === 'skipped') return 'not-run'
+            // A cancellation report is authoritative: a completed valid report may have
+            // finished before Actions marked the step cancelled; an incomplete report fails.
+            if (outcome === 'cancelled' && report) {
+              return successfulChecks(report, requiredChecks, requiredFlags) && report.cancelled !== true ? 'passed' : 'failed'
+            }
+            if (outcome === 'cancelled') return 'not-run'
+            return 'failed'
+          }
+          const sqlBlocked = sql?.checks?.some((check) => check.code === 'SSH_IMAGE_BUILD_FAILED') === true || sql?.errorCode === 'SSH_IMAGE_BUILD_FAILED'
+          const sqlStatus = sqlBlocked
+            ? 'blocked'
+            : status(sql, process.env.SQL_OUTCOME, expectedSqlChecks, ['testsPassed', 'cleanupPassed', 'passed'])
+          const secureStatus = status(secure, process.env.SECURE_OUTCOME, expectedSecureChecks, ['testsPassed', 'cleanupPassed', 'passed'])
+          const secureRequired = process.env.REQUESTED_SCOPE !== 'sql-security'
+          const sqlRequired = process.env.REQUESTED_SCOPE !== 'databases'
+          const required = []
+          const notRequired = []
+          if (secureRequired) required.push('secureFixture')
+          else notRequired.push('secureFixture')
+          if (sqlRequired) required.push('sqlSecureFixture')
+          else notRequired.push('sqlSecureFixture')
+          const overall = required.length === 0 ? 'not-run' : required.every((name) => ({ secureFixture: secureStatus, sqlSecureFixture: sqlStatus }[name]) === 'passed') ? 'passed' :
+            required.some((name) => ({ secureFixture: secureStatus, sqlSecureFixture: sqlStatus }[name]) === 'blocked') ? 'blocked' :
+            required.some((name) => ({ secureFixture: secureStatus, sqlSecureFixture: sqlStatus }[name]) === 'failed') ? 'failed' : 'not-run'
+          const summary = {
+            schemaVersion: 1,
+            generatedAt: new Date().toISOString(),
+            source: 'native-verify',
+            commit: process.env.GITHUB_SHA,
+            runId: process.env.GITHUB_RUN_ID,
+            runAttempt: process.env.GITHUB_RUN_ATTEMPT,
+            requestedScope: process.env.REQUESTED_SCOPE,
+            effectiveScope: process.env.REQUESTED_SCOPE,
+            overall,
+            required,
+            notRequired,
+            secureFixture: { status: secureStatus, testsRun: secure?.testsPassed === true, passedChecks: secure?.checks?.filter((check) => check.result === 'passed').map((check) => check.name) ?? [], required: secureRequired },
+            sqlSecureFixture: { status: sqlStatus, testsRun: sql?.testsPassed === true, passedChecks: sql?.checks?.filter((check) => check.result === 'passed').map((check) => check.name) ?? [], required: sqlRequired, requiredTests: expectedSqlChecks.slice(2, 6), reason: sqlStatus === 'blocked' ? 'SSH_IMAGE_BUILD_FAILED' : undefined }
+          }
+          writeFileSync('out/native-secure/status-summary.json', JSON.stringify(summary, null, 2) + '\n')
+          NODE
+      - name: Upload public secure fixture status summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-secure-status-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/native-secure/status-summary.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Upload public pagination performance evidence only
         if: always() && inputs.scope != 'sql-security'
         uses: actions/upload-artifact@v4
         with:
-          name: native-page-performance
+          name: native-page-performance-${{ github.run_id }}-${{ github.run_attempt }}
           path: out/page-performance/
           if-no-files-found: error
           retention-days: 14

@@ -342,6 +342,12 @@ export interface TableDescription {
    * 而不是等到用户改了单元格才报错。
    */
   readonly hasUniqueKey: boolean
+  /** 驱动是否完整读取了本表所需的结构元数据；incomplete 时禁止写计划。 */
+  readonly metadataStatus?: 'complete' | 'incomplete'
+  readonly metadataErrors?: Readonly<{
+    readonly missingSections?: readonly string[]
+    readonly failures?: readonly Readonly<{ readonly section: string; readonly code: string; readonly message: string }>[]
+  }>
   /** 唯一约束（表结构的一部分），与索引分开表达。 */
   readonly uniqueConstraints?: readonly UniqueConstraintDescription[]
   /** 外键约束。ER 图的关系线就来自这里。 */

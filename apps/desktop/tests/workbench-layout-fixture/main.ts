@@ -19,7 +19,7 @@ Object.assign(window, {
       if (method === 'listConnections') return [connection]
       if (method === 'listChildren' && args[0] === null) return [root]
       if (method === 'listChildren' && args[0] === root.id) return [table]
-      if (method === 'migrationStatus') return { legacyConfigImported: false, legacySecretsRequireReentry: false, warnings: [] }
+      if (method === 'migrationStatus') return { legacyConfigImported: false, legacySecretsRequireReentry: false, legacySqlHistoryImported: false, legacySavedSqlImported: false, pendingCredentialCleanupCount: 0, warnings: [] }
       if (method === 'describeTable' && args[0] === table.id) return { hasUniqueKey: true,
         columns: columns.map((column, index) => ({ name: column.name, typeName: index ? 'TEXT' : 'BIGINT',
           nullable: Boolean(index), primaryKeyOrdinal: index ? null : 1, generated: null, identity: null })) }

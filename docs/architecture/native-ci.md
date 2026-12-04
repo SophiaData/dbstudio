@@ -49,7 +49,14 @@ pnpm test:native-architecture
 pnpm typecheck:desktop
 ```
 
-workflow 文件的本地 YAML 解析、固定命令检查或上述两项通过不等于 GitHub macOS/Linux runner 已通过；只有真实 workflow 执行结果能确认平台门禁。
+Live secure fixtures are fail-closed outside GitHub Actions (`GITHUB_ACTIONS=true`); local invocation may use `--prepare-only` to inspect synthetic private templates without Docker or Cargo. This prevents a developer shell from accidentally creating containers or claiming native evidence.
+`native-verify` uploads `native-secure-status-<run>-<attempt>` with only a public status summary. The summary records the commit, workflow run/attempt and each fixture as `passed`, `failed`, `blocked`, or `not-run`; private certificates, credentials, environment files, container IDs/logs and backup directories are never uploaded. Redis/Kafka live Cargo invocations include `cargo test --locked` and the private fixture report records the exact argument vector.
+
+The SQL fixture's SSH image build is a prerequisite. If Docker rejects that build, the public summary records `blocked` with `reason: SSH_IMAGE_BUILD_FAILED` and `testsRun: false`; it is not reported as a driver pass.
+
+### macOS candidate boundary
+
+`.github/workflows/macos-installed-candidate.yml` accepts only a successful `native-release-candidates` run, downloads its exact `verified-native-candidates-<run>-<attempt>` artifact, verifies source/version/SHA-256 identity, then on `macos-15` mounts the arm64 DMG read-only, copies the `.app` into a new temporary directory, and checks bundle completeness and the arm64 executable. Its artifact is static installation evidence only: first launch, signing, notarization, keyring behavior and interactive GUI acceptance remain `not-run` until a human performs platform acceptance.
 
 ## 首轮 tag CI 记录
 

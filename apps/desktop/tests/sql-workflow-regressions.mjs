@@ -20,7 +20,7 @@ export const backend = new Proxy({}, { get(_target, method) {
   return (...args: unknown[]) => (globalThis as any).__DBSTUDIO_SQL_WORKFLOW_BACKEND__[method](...args)
 } });
 export const errorText = (error: any) => typeof error?.message === 'string' ? error.message : 'SYNTHETIC_BACKEND_ERROR';
-export const migrationStatus = async () => ({ legacySecretsRequireReentry: false, warnings: [] });
+export const migrationStatus = async () => ({ legacyConfigImported: false, legacySecretsRequireReentry: false, legacySqlHistoryImported: false, legacySavedSqlImported: false, pendingCredentialCleanupCount: 0, warnings: [] });
 `, { flag: 'wx', mode: 0o600 })
 await build({
   configFile: false, envFile: false, root: output, envDir: output, logLevel: 'silent',

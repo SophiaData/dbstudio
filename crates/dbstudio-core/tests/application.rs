@@ -1,4 +1,4 @@
-use dbstudio_core::{AppError, Application, SecretStore};
+use dbstudio_core::{read_sql_file, AppError, Application, SecretStore};
 use dbstudio_protocol::SecretMap;
 use serde_json::{json, Value};
 use std::{collections::HashMap, fs, path::PathBuf, sync::{Arc, Mutex}};
@@ -11,13 +11,55 @@ impl SecretStore for FixtureSecrets {
     fn set(&self, key: &str, secret: &SecretMap) -> Result<(), AppError> { self.0.lock().unwrap().insert(key.into(), secret.clone()); Ok(()) }
     fn remove(&self, key: &str) -> Result<(), AppError> { self.0.lock().unwrap().remove(key); Ok(()) }
 }
+
+#[derive(Default)]
+struct ControlledSecrets {
+    values: Mutex<HashMap<String, SecretMap>>,
+    fail_set: Mutex<bool>,
+    fail_set_after_write: Mutex<bool>,
+    fail_remove: Mutex<std::collections::HashSet<String>>,
+    fail_remove_for_next_set: Mutex<bool>,
+}
+impl ControlledSecrets {
+    fn set_failure(&self, value: bool) { *self.fail_set.lock().unwrap() = value; }
+    fn set_failure_after_write(&self) { *self.fail_set.lock().unwrap() = true; *self.fail_set_after_write.lock().unwrap() = true; }
+    fn fail_remove_for_next_set(&self) { *self.fail_remove_for_next_set.lock().unwrap() = true; }
+    fn fail_remove_for(&self, key: &str) { self.fail_remove.lock().unwrap().insert(key.into()); }
+    fn allow_remove_for(&self, key: &str) { self.fail_remove.lock().unwrap().remove(key); }
+    fn keys(&self) -> Vec<String> { self.values.lock().unwrap().keys().cloned().collect() }
+}
+impl SecretStore for ControlledSecrets {
+    fn get(&self, key: &str) -> Result<Option<SecretMap>, AppError> {
+        Ok(self.values.lock().unwrap().get(key).cloned())
+    }
+    fn set(&self, key: &str, secret: &SecretMap) -> Result<(), AppError> {
+        let fail = *self.fail_set.lock().unwrap();
+        let fail_after_write = std::mem::take(&mut *self.fail_set_after_write.lock().unwrap());
+        if fail && !fail_after_write {
+            return Err(AppError::new("secret-storage-unavailable", "synthetic secret-store set failure"));
+        }
+        self.values.lock().unwrap().insert(key.into(), secret.clone());
+        if std::mem::take(&mut *self.fail_remove_for_next_set.lock().unwrap()) {
+            self.fail_remove.lock().unwrap().insert(key.into());
+        }
+        if fail { return Err(AppError::new("secret-storage-unavailable", "synthetic post-write secret-store set failure")); }
+        Ok(())
+    }
+    fn remove(&self, key: &str) -> Result<(), AppError> {
+        if self.fail_remove.lock().unwrap().contains(key) {
+            return Err(AppError::new("secret-storage-unavailable", "synthetic secret-store remove failure"));
+        }
+        self.values.lock().unwrap().remove(key);
+        Ok(())
+    }
+}
 fn private_dir() -> PathBuf {
     let path = std::env::temp_dir().join(format!("dbstudio-native-core-test-{}", Uuid::new_v4()));
     let mut builder = fs::DirBuilder::new(); builder.recursive(true);
     #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
     builder.create(&path).unwrap(); path
 }
-fn app(base: &PathBuf, secrets: Arc<FixtureSecrets>) -> Application { Application::open(base.clone(), secrets).unwrap() }
+fn app(base: &PathBuf, secrets: Arc<dyn SecretStore>) -> Application { Application::open(base.clone(), secrets).unwrap() }
 fn sqlite(app: &Application, base: &PathBuf, name: &str) -> Value {
     let file = base.join(format!("{name}.sqlite")); fs::write(&file, b"").unwrap();
     let summary = app.call("addConnection", vec![json!({"dialectId":"sqlite","name":name,"options":{"file":file}})]).unwrap();
@@ -25,6 +67,195 @@ fn sqlite(app: &Application, base: &PathBuf, name: &str) -> Value {
 }
 fn root(summary: &Value) -> String { format!("connection:{}", summary["id"].as_str().unwrap()) }
 fn statement(app: &Application, node: &str, sql: &str) -> Value { app.call("executeStatement", vec![json!(node),json!(sql)]).unwrap() }
+fn credential_config(base: &PathBuf, name: &str) -> Value {
+    let file = base.join(format!("{name}.sqlite"));
+    fs::write(&file, b"").unwrap();
+    json!({"dialectId":"sqlite","name":name,"options":{"file":file}})
+}
+
+#[test]
+fn credential_store_failure_keeps_new_connection_memory_only() {
+    let base = private_dir();
+    let secrets = Arc::new(ControlledSecrets::default());
+    secrets.set_failure(true);
+    let application = app(&base, secrets.clone());
+    let summary = application.call("addConnection", vec![credential_config(&base, "memory-only"), json!({"dbPassword":"synthetic-password"})]).unwrap();
+    assert_eq!(summary["credentialState"], "memory-only");
+    assert_eq!(summary["persisted"], false);
+    assert_eq!(summary["secretStored"], false);
+    assert!(!base.join("connections-v2.json").exists());
+    assert_eq!(secrets.keys().len(), 0);
+    application.close().unwrap();
+}
+
+#[test]
+fn credential_set_error_with_side_effect_uses_cleanup_journal() {
+    let base = private_dir();
+    let secrets = Arc::new(ControlledSecrets::default());
+    secrets.set_failure_after_write();
+    secrets.fail_remove_for_next_set();
+    let application = app(&base, secrets.clone());
+    let summary = application.call("addConnection", vec![credential_config(&base, "set-side-effect"), json!({"dbPassword":"synthetic-password"})]).unwrap();
+    assert_eq!(summary["credentialState"], "memory-only");
+    assert!(summary["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().is_some_and(|value| value.contains("暂存凭据清理失败"))));
+    assert_eq!(secrets.keys().len(), 1);
+    assert_eq!(application.call("migrationStatus", vec![]).unwrap()["pendingCredentialCleanupCount"], 1);
+
+    let key = secrets.keys().into_iter().next().unwrap();
+    secrets.allow_remove_for(&key);
+    assert_eq!(application.call("listConnections", vec![]).unwrap()[0]["id"], summary["id"]);
+    assert!(secrets.keys().is_empty());
+    application.close().unwrap();
+}
+
+#[test]
+fn memory_only_connection_update_never_becomes_restart_visible() {
+    let base = private_dir();
+    let secrets = Arc::new(ControlledSecrets::default());
+    secrets.set_failure(true);
+    let application = app(&base, secrets.clone());
+    let summary = application.call("addConnection", vec![credential_config(&base, "memory-only-update"), json!({"dbPassword":"synthetic-password"})]).unwrap();
+    let id = summary["id"].as_str().unwrap().to_owned();
+    let updated = application.call("updateConnection", vec![json!(id), json!({"name":"updated-memory-only"})]).unwrap();
+    assert_eq!(updated["credentialState"], "memory-only");
+    assert_eq!(updated["name"], "updated-memory-only");
+    let persisted: Value = serde_json::from_slice(&fs::read(base.join("connections-v2.json")).unwrap()).unwrap();
+    assert_eq!(persisted["connections"], json!([]));
+    application.close().unwrap();
+    let reopened = app(&base, secrets);
+    assert_eq!(reopened.call("listConnections", vec![]).unwrap(), json!([]));
+    reopened.close().unwrap();
+}
+
+#[test]
+fn credential_remove_failure_leaves_cleanup_marker_for_retry() {
+    let base = private_dir();
+    let secrets = Arc::new(ControlledSecrets::default());
+    let application = app(&base, secrets.clone());
+    let summary = application.call("addConnection", vec![credential_config(&base, "remove-retry"), json!({"dbPassword":"synthetic-password"})]).unwrap();
+    let id = summary["id"].as_str().unwrap().to_owned();
+    let key = secrets.keys().into_iter().next().unwrap();
+    secrets.fail_remove_for(&key);
+    let error = application.call("removeConnection", vec![json!(id.clone())]).unwrap_err();
+    assert_eq!(error.code, "secret-cleanup-pending");
+    let listed = application.call("listConnections", vec![]).unwrap();
+    assert_eq!(listed[0]["credentialState"], "cleanup-pending");
+    assert_eq!(listed[0]["persisted"], true);
+    secrets.allow_remove_for(&key);
+    application.call("removeConnection", vec![json!(id)]).unwrap();
+    assert_eq!(application.call("listConnections", vec![]).unwrap(), json!([]));
+    application.close().unwrap();
+}
+
+#[test]
+fn credential_update_old_key_cleanup_failure_is_restart_visible_and_retryable() {
+    let base = private_dir();
+    let secrets = Arc::new(ControlledSecrets::default());
+    let application = app(&base, secrets.clone());
+    let summary = application.call("addConnection", vec![credential_config(&base, "update-retry"), json!({"dbPassword":"old-password"})]).unwrap();
+    let id = summary["id"].as_str().unwrap().to_owned();
+    let old_key = secrets.keys().into_iter().next().unwrap();
+    secrets.fail_remove_for(&old_key);
+    let updated = application.call("updateConnection", vec![json!(id.clone()), json!({"name":"updated"}), json!({"dbPassword":"new-password"})]).unwrap();
+    assert_eq!(updated["credentialState"], "cleanup-pending");
+    assert!(updated["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str() == Some("连接已更新，但旧凭据未能清理")));
+    application.close().unwrap();
+    let reopened = app(&base, secrets.clone());
+    assert_eq!(reopened.call("listConnections", vec![]).unwrap()[0]["credentialState"], "cleanup-pending");
+    assert_eq!(reopened.call("updateConnection", vec![json!(id.clone()), json!({"name":"blocked"})]).unwrap_err().code, "secret-cleanup-pending");
+    secrets.allow_remove_for(&old_key);
+    reopened.call("removeConnection", vec![json!(id)]).unwrap();
+    assert_eq!(reopened.call("listConnections", vec![]).unwrap(), json!([]));
+    reopened.close().unwrap();
+}
+
+#[test]
+fn credential_update_staged_key_cleanup_failure_is_persisted_for_retry() {
+    let base = private_dir();
+    let secrets = Arc::new(ControlledSecrets::default());
+    let application = app(&base, secrets.clone());
+    let summary = application.call("addConnection", vec![credential_config(&base, "staged-update"), json!({"dbPassword":"old-password"})]).unwrap();
+    let id = summary["id"].as_str().unwrap().to_owned();
+    let old_key = secrets.keys().into_iter().next().unwrap();
+    secrets.fail_remove_for_next_set();
+    let oversized = "x".repeat(8 * 1024 * 1024);
+    let error = application.call("updateConnection", vec![json!(id.clone()), json!({"options":{"extra":oversized}}), json!({"dbPassword":"new-password"})]).unwrap_err();
+    assert_eq!(error.code, "secret-cleanup-pending");
+    let new_key = secrets.keys().into_iter().find(|key| key != &old_key).unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(base.join("connections-v2.json")).unwrap()).unwrap();
+    assert_eq!(saved["connections"][0]["credentialState"], "persisted");
+    assert_eq!(saved["connections"][0]["secretKey"], json!(old_key));
+    assert!(saved["connections"][0]["cleanupPendingKey"].is_null());
+    assert_eq!(application.call("migrationStatus", vec![]).unwrap()["pendingCredentialCleanupCount"], 1);
+    application.close().unwrap();
+
+    let reopened = app(&base, secrets.clone());
+    assert_eq!(reopened.call("migrationStatus", vec![]).unwrap()["pendingCredentialCleanupCount"], 1);
+    secrets.allow_remove_for(&new_key);
+    reopened.close().unwrap();
+
+    let cleaned = app(&base, secrets.clone());
+    assert_eq!(cleaned.call("migrationStatus", vec![]).unwrap()["pendingCredentialCleanupCount"], 0);
+    assert_eq!(cleaned.call("listConnections", vec![]).unwrap()[0]["id"], json!(id));
+    cleaned.call("removeConnection", vec![json!(id)]).unwrap();
+    assert!(secrets.keys().is_empty());
+    cleaned.close().unwrap();
+}
+
+#[test]
+fn credential_add_staged_key_cleanup_failure_uses_small_retry_journal() {
+    let base = private_dir();
+    let secrets = Arc::new(ControlledSecrets::default());
+    let application = app(&base, secrets.clone());
+    secrets.fail_remove_for_next_set();
+    let mut config = credential_config(&base, "staged-add");
+    config["options"]["extra"] = json!("x".repeat(8 * 1024 * 1024));
+
+    let error = application.call("addConnection", vec![config, json!({"dbPassword":"synthetic-password"})]).unwrap_err();
+    assert_eq!(error.code, "secret-cleanup-pending");
+    assert!(error.message.contains("下次启动会重试"));
+    assert_eq!(application.call("listConnections", vec![]).unwrap(), json!([]));
+    assert_eq!(application.call("migrationStatus", vec![]).unwrap()["pendingCredentialCleanupCount"], 1);
+    assert_eq!(secrets.keys().len(), 1);
+    application.close().unwrap();
+
+    let key = secrets.keys().into_iter().next().unwrap();
+    secrets.allow_remove_for(&key);
+    let reopened = app(&base, secrets.clone());
+    assert_eq!(reopened.call("migrationStatus", vec![]).unwrap()["pendingCredentialCleanupCount"], 0);
+    assert_eq!(secrets.keys().len(), 0);
+    assert_eq!(reopened.call("listConnections", vec![]).unwrap(), json!([]));
+    reopened.close().unwrap();
+}
+
+#[test]
+fn cleanup_journal_refuses_to_remove_a_key_owned_by_a_saved_connection() {
+    let base = private_dir();
+    let secrets = Arc::new(ControlledSecrets::default());
+    let application = app(&base, secrets.clone());
+    application.call("addConnection", vec![credential_config(&base, "journal-key-conflict"), json!({"dbPassword":"synthetic-password"})]).unwrap();
+    let key = secrets.keys().into_iter().next().unwrap();
+    application.close().unwrap();
+
+    fs::write(base.join("credential-cleanup-v1.json"), serde_json::to_vec(&json!({"schemaVersion":1,"keys":[key]})).unwrap()).unwrap();
+    assert!(Application::open(base, secrets.clone()).is_err());
+    assert_eq!(secrets.keys().len(), 1);
+}
+
+#[test]
+fn sql_file_reader_enforces_native_boundary() {
+    let root = private_dir();
+    let valid = root.join("fixture.SQL");
+    fs::write(&valid, b"SELECT 'utf8-\xe4\xb8\xad';").unwrap();
+    let result = read_sql_file(&valid).unwrap();
+    assert_eq!(result["path"], valid.to_str().unwrap());
+    assert_eq!(result["content"], "SELECT 'utf8-中';");
+    let invalid_ext = root.join("fixture.txt"); fs::write(&invalid_ext, b"SELECT 1").unwrap();
+    assert_eq!(read_sql_file(&invalid_ext).unwrap_err().code, "invalid-argument");
+    let invalid_utf8 = root.join("bad.sql"); fs::write(&invalid_utf8, [0xff]).unwrap();
+    assert_eq!(read_sql_file(&invalid_utf8).unwrap_err().code, "invalid-argument");
+    assert_eq!(read_sql_file(std::path::Path::new("relative.sql")).unwrap_err().code, "invalid-argument");
+}
 
 #[test]
 fn native_sqlite_application_roundtrip_and_session_cursor_isolation() {
@@ -72,6 +303,11 @@ fn legacy_config_migration_preserves_originals_and_reports_credential_reentry() 
     let summary = application.call("listConnections", vec![]).unwrap();
     assert_eq!(summary[0]["secretStored"], false); assert!(!summary[0]["warnings"].as_array().unwrap().is_empty());
     assert_eq!(application.call("connectConnection", vec![json!("c1")]).unwrap_err().code, "secret-reentry-required");
+    // An empty credential patch is not a re-entry and must not clear the durable
+    // marker or create a cleanup-pending record for a placeholder key.
+    application.call("updateConnection", vec![json!("c1"),json!({"name":"still-legacy"}),json!({})]).unwrap();
+    assert_eq!(application.call("migrationStatus", vec![]).unwrap()["legacySecretsRequireReentry"], true);
+    assert_eq!(application.call("listConnections", vec![]).unwrap()[0]["name"], "still-legacy");
     assert_eq!(fs::read(base.join("connections.json")).unwrap(), original_text);
     assert_eq!(fs::read(base.join("secrets.json")).unwrap(), ciphertext_fixture);
     assert!(base.join("connections-v2.json").exists());
@@ -89,7 +325,7 @@ fn legacy_config_migration_preserves_originals_and_reports_credential_reentry() 
 fn sql_library_is_persisted_in_separate_v2_files_and_unsupported_is_explicit() {
     let base = private_dir(); let secrets = Arc::new(FixtureSecrets::default());
     let application = app(&base, secrets.clone());
-    assert_eq!(application.call("migrationStatus", vec![]).unwrap(), json!({"legacyConfigImported":false,"legacySecretsRequireReentry":false,"legacySqlHistoryImported":false,"legacySavedSqlImported":false,"warnings":[]}));
+    assert_eq!(application.call("migrationStatus", vec![]).unwrap(), json!({"legacyConfigImported":false,"legacySecretsRequireReentry":false,"legacySqlHistoryImported":false,"legacySavedSqlImported":false,"pendingCredentialCleanupCount":0,"warnings":[]}));
     let saved = application.call("saveSql", vec![Value::Null,json!("one"),json!("SELECT 1")]).unwrap();
     application.call("saveSql", vec![saved["id"].clone(),json!("updated"),json!("SELECT 2")]).unwrap();
     application.call("recordSqlHistory", vec![json!({"connectionId":"removed","dialectId":"sqlite","sql":"SELECT 1","elapsedMs":2,"status":"success","returnedRows":1})]).unwrap();

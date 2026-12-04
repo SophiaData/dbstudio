@@ -1,5 +1,5 @@
 //! Native, bounded local CSV import and paged export. No JavaScript backend.
-//! Partial exports are deliberately retained: publishing never replaces a user file.
+//! Export writes a task-owned hidden partial and removes it after publication or failure.
 use crate::{session::Session, with_export_destination_shared, AppError, Application};
 use dbstudio_protocol::Driver;
 use serde_json::{json, Value};
@@ -266,8 +266,17 @@ impl CsvReader {
         }
     }
 }
-fn blank(record: &Record) -> bool {
-    record.issue.is_none() && record.fields.len() == 1 && !record.fields[0].quoted && record.fields[0].value.is_empty()
+/// A one-field unquoted empty record is only a blank line when the CSV is
+/// known to have more than one column. For a known single-column CSV it is a
+/// valid unquoted empty field and therefore maps to NULL (with the configured
+/// null marker). `None` is used while discovering a header's column count, so
+/// leading blank lines remain ignorable rather than becoming a header.
+fn blank(record: &Record, known_columns: Option<usize>) -> bool {
+    record.issue.is_none()
+        && record.fields.len() == 1
+        && !record.fields[0].quoted
+        && record.fields[0].value.is_empty()
+        && known_columns != Some(1)
 }
 fn issue(code: &str, row: Option<u64>, line: Option<u64>, column: Option<usize>, name: Option<&str>) -> Value {
     json!({"code":code,"message":match code {
@@ -289,6 +298,7 @@ fn preview_scan(file: File, options: &CsvOptions, cancelled_check: impl Fn() -> 
     let mut error_count = 0;
     let mut total = 0u64;
     let mut first = true;
+    let mut known_columns = None;
     loop {
         cancelled_check()?;
         let record = match reader.next() {
@@ -299,9 +309,10 @@ fn preview_scan(file: File, options: &CsvOptions, cancelled_check: impl Fn() -> 
                 break;
             }
         };
-        if blank(&record) { continue }
+        if blank(&record, known_columns) { continue }
         let header = first && options.header;
         if first {
+            known_columns = Some(record.fields.len());
             names = record.fields.iter().enumerate().map(|(index, field)| if options.header { field.value.clone() } else { format!("column_{}", index + 1) }).collect();
             for (index, name) in names.iter().enumerate() {
                 let duplicate = names.iter().filter(|other| *other == name).count() > 1;
@@ -456,7 +467,7 @@ fn start_import(app: &Application, request: &Value) -> Result<Value> {
             loop {
                 task.check()?;
                 let record = match reader.next()? { Some(record) => record, None => break };
-                if blank(&record) { continue }
+                if blank(&record, Some(columns.len())) { continue }
                 if first { first = false; if options.header { continue } }
                 row_number += 1;
                 if record.issue.is_some() || record.fields.len() != columns.len() { return Err(AppError::new("source-changed", "CSV 在导入期间出现结构变化")) }
@@ -677,6 +688,46 @@ fn emit(writer: &mut BufWriter<File>, written: &mut u64, value: &str) -> Result<
     *written += value.len() as u64;
     Ok(())
 }
+
+/// Remove only the task-owned hidden partial file. A symlink or non-regular file is
+/// deliberately retained rather than followed or removed, so cleanup cannot delete
+/// a path that the task did not create.
+fn remove_export_partial(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => false,
+        Ok(_) => fs::remove_file(path).is_ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn record_partial_cleanup(task: &Task, partial: &Path, created: bool, retain_on_failure: bool) -> Result<()> {
+    if !created {
+        task.update(|progress| {
+            if let Some(object) = progress.as_object_mut() { object.remove("partialPath"); }
+            progress["partialCleanup"] = json!("not-created");
+        })?;
+    } else if remove_export_partial(partial) {
+        task.update(|progress| {
+            if let Some(object) = progress.as_object_mut() { object.remove("partialPath"); }
+            progress["partialCleanup"] = json!("removed");
+        })?;
+    } else if retain_on_failure {
+        task.update(|progress| {
+            progress["partialCleanup"] = json!("retained");
+            progress["cleanupWarning"] = json!("导出临时文件未能安全清理，已保留供后续人工处理");
+        })?;
+    } else {
+        // Publication already succeeded. Keep the successful result and expose the
+        // narrow cleanup failure instead of reporting a false export failure.
+        task.update(|progress| {
+            progress["partialCleanup"] = json!("retained");
+            progress["cleanupWarning"] = json!("导出已发布，但临时文件未能安全清理");
+        })?;
+    }
+    Ok(())
+}
+
 fn start_export(app: &Application, request: &Value) -> Result<Value> {
     let destination = absolute(text(request, "destinationPath")?)?;
     app.validate_export_destination(&destination)?;
@@ -723,9 +774,6 @@ fn start_export(app: &Application, request: &Value) -> Result<Value> {
         };
         with_export_destination_shared(&state, &protected_root, &destination, || { task.check()?; Ok(()) })?;
         let partial = destination.parent().unwrap().join(format!(".dbstudio-{}-export.partial", task.id));
-        let mut open = OpenOptions::new(); open.write(true).create_new(true);
-        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; open.mode(0o600); }
-        let mut writer = BufWriter::new(open.open(&partial).map_err(io_error)?);
         task.update(|p| p["partialPath"] = json!(partial))?;
         let mut cursor: Option<Value> = None;
         let mut written = 0u64;
@@ -733,7 +781,12 @@ fn start_export(app: &Application, request: &Value) -> Result<Value> {
         let mut batches = 0u64;
         let mut first_row = true;
         let mut column_names: Vec<String> = Vec::new();
+        let mut partial_created = false;
         let result = (|| {
+            let mut open = OpenOptions::new(); open.write(true).create_new(true);
+            #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; open.mode(0o600); }
+            let mut writer = BufWriter::new(open.open(&partial).map_err(io_error)?);
+            partial_created = true;
             task.check()?;
             let mut page = driver_call(driver, "runQuery", vec![json!(sql),json!({"limit":batch_size,"signalId":task.id})])?;
             cursor = page.get("cursorId").filter(|v| !v.is_null()).cloned();
@@ -816,6 +869,8 @@ fn start_export(app: &Application, request: &Value) -> Result<Value> {
             Ok(json!({"rowsRead":rows_read,"bytesWritten":written,"batches":batches,"committedPath":destination}))
         })();
         if let Some(cursor) = cursor { let _ = driver_call(driver, "closeCursor",vec![cursor]); }
+        let cleanup_is_success = result.is_ok();
+        let _ = record_partial_cleanup(task, &partial, partial_created, !cleanup_is_success);
         match result {
             Err(_) if task.cancel.load(Ordering::Acquire) || !task.session.is_active() => Err(cancelled()),
             result => result,
@@ -948,7 +1003,8 @@ mod cancellation_fixtures {
         let result = app.call("waitTransfer",vec![task["taskId"].clone()]).unwrap();
         assert_eq!(result["status"],"cancelled");
         assert!(!destination.exists());
-        assert!(Path::new(result["partialPath"].as_str().unwrap()).is_file());
+        assert_eq!(result["partialCleanup"], "removed");
+        assert!(result["partialPath"].is_null());
         app.close().unwrap();
     }
     #[test]
@@ -970,7 +1026,8 @@ mod cancellation_fixtures {
         assert_eq!(result["status"],"failed");
         assert_eq!(result["code"],"database-path");
         assert!(!destination.exists());
-        assert!(Path::new(result["partialPath"].as_str().unwrap()).is_file());
+        assert_eq!(result["partialCleanup"], "removed");
+        assert!(result["partialPath"].is_null());
         app.close().unwrap();
     }
     #[test]

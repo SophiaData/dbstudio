@@ -25,9 +25,28 @@ class FixtureFailure extends Error {
   constructor(code) { super(code); this.code = code }
 }
 const requireFixture = (condition, code) => { if (!condition) throw new FixtureFailure(code) }
-const pause = (ms) => new Promise((done) => setTimeout(done, ms))
+function pause(ms, signal) {
+  if (signal.aborted) return Promise.reject(new FixtureFailure('FIXTURE_CANCELLED'))
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve() }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      reject(new FixtureFailure('FIXTURE_CANCELLED'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+const throwIfAborted = (signal) => { if (signal.aborted) throw new FixtureFailure('FIXTURE_CANCELLED') }
+const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve))
+async function yieldToSignals(signal) {
+  // execFileSync blocks delivery of queued Node signal callbacks until control yields.
+  await yieldToEventLoop()
+  throwIfAborted(signal)
+}
 
 function command(program, args, { env, timeout = 30000, input, code = 'SUBPROCESS_FAILED' } = {}) {
+  // execFileSync delays signal-handler delivery until return; its timeout does not guarantee fixture cleanup.
   try {
     return execFileSync(program, args, { cwd: ROOT, env, input, encoding: 'utf8',
       stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 4 * 1024 * 1024, timeout, killSignal: 'SIGKILL' }).trim()
@@ -40,19 +59,23 @@ function privateFile(path, content) {
   requireFixture(info.isFile() && !info.isSymbolicLink() && (info.mode & 0o777) === 0o600, 'PRIVATE_FILE_MODE_INVALID')
 }
 function privateDirectory(path) {
-  mkdirSync(path, { mode: 0o700 })
+  mkdirSync(path, { recursive: true, mode: 0o700 })
   const info = lstatSync(path)
   requireFixture(info.isDirectory() && !info.isSymbolicLink() && (info.mode & 0o777) === 0o700, 'PRIVATE_DIRECTORY_MODE_INVALID')
 }
 function ensureBackups() {
-  const path = join(ROOT, 'backups')
+  const path = process.env.RUNNER_TEMP
+    ? join(process.env.RUNNER_TEMP, 'dbstudio-native-secure-evidence')
+    : join(ROOT, 'backups')
   try {
     const info = lstatSync(path)
-    requireFixture(info.isDirectory() && !info.isSymbolicLink(), 'BACKUPS_DIRECTORY_UNSAFE')
+    requireFixture(info.isDirectory() && !info.isSymbolicLink() && (info.mode & 0o777) === 0o700, 'BACKUPS_DIRECTORY_UNSAFE')
   } catch (error) {
     if (error instanceof FixtureFailure) throw error
     requireFixture(error.code === 'ENOENT', 'BACKUPS_DIRECTORY_UNAVAILABLE')
-    mkdirSync(path, { mode: 0o700 })
+    mkdirSync(path, { recursive: true, mode: 0o700 })
+    const info = lstatSync(path)
+    requireFixture(info.isDirectory() && !info.isSymbolicLink() && (info.mode & 0o777) === 0o700, 'BACKUPS_DIRECTORY_UNSAFE')
   }
   return path
 }
@@ -194,53 +217,81 @@ function publishedPort(fixture) {
   requireFixture(/^\d+$/.test(value) && Number(value) > 0 && Number(value) <= 65535, 'PUBLISHED_PORT_INVALID')
   return Number(value)
 }
-async function healthy(fixture) {
+async function healthy(fixture, signal) {
   const deadline = Date.now() + HEALTH_LIMIT_MS
   while (Date.now() < deadline) {
+    throwIfAborted(signal)
     const status = docker(['inspect', '--format', '{{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{end}}', fixture.id],
       { timeout: Math.max(1, Math.min(4000, deadline - Date.now())), code: 'HEALTH_INSPECTION_FAILED' })
+    throwIfAborted(signal)
     if (status === 'true healthy') return
     requireFixture(status.startsWith('true '), 'FIXTURE_EXITED')
     requireFixture(status !== 'true unhealthy', 'FIXTURE_UNHEALTHY')
-    await pause(Math.min(1000, Math.max(1, deadline - Date.now())))
+    await pause(Math.min(1000, Math.max(1, deadline - Date.now())), signal)
   }
   throw new FixtureFailure('HEALTH_TIMEOUT')
 }
-async function tlsHandshake(port, ca) {
+async function tlsHandshake(port, ca, signal) {
+  throwIfAborted(signal)
   await new Promise((done, reject) => {
     const socket = tls.connect({ host: '127.0.0.1', port, servername: 'localhost', ca, rejectUnauthorized: true })
-    const timer = setTimeout(() => { socket.destroy(); reject(new FixtureFailure('TLS_HEALTH_TIMEOUT')) }, 5000)
-    socket.once('secureConnect', () => {
+    const finish = (error) => {
       clearTimeout(timer)
-      const authorized = socket.authorized
+      signal.removeEventListener('abort', onAbort)
       socket.destroy()
-      authorized ? done() : reject(new FixtureFailure('TLS_HEALTH_FAILED'))
-    })
-    socket.once('error', () => { clearTimeout(timer); socket.destroy(); reject(new FixtureFailure('TLS_HEALTH_FAILED')) })
+      error ? reject(error) : done()
+    }
+    const timer = setTimeout(() => finish(new FixtureFailure('TLS_HEALTH_TIMEOUT')), 5000)
+    const onAbort = () => finish(new FixtureFailure('FIXTURE_CANCELLED'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    socket.once('secureConnect', () => socket.authorized ? finish() : finish(new FixtureFailure('TLS_HEALTH_FAILED')))
+    socket.once('error', () => finish(new FixtureFailure('TLS_HEALTH_FAILED')))
+    if (signal.aborted) onAbort()
   })
 }
-function runNativeTest(name, env) {
-  const output = command('cargo', ['test', '-p', 'dbstudio-drivers', '--test', 'nosql_native', name,
-    '--', '--ignored', '--exact', '--test-threads=1'], { env, timeout: 180000, code: 'NATIVE_TLS_TEST_FAILED' })
-  // Cargo succeeds with zero matches too. Require the exact test and an executed one-test summary.
+async function runNativeTest(name, env, signal) {
+  throwIfAborted(signal)
+  const cargoArgs = ['test', '-p', 'dbstudio-drivers', '--test', 'nosql_native', name,
+    '--', '--ignored', '--exact', '--test-threads=1']
+  const output = command('cargo', cargoArgs, { env, timeout: 180000, code: 'NATIVE_TLS_TEST_FAILED' })
+  // execFileSync blocks signal delivery; yield before reporting success or starting another test.
+  await yieldToSignals(signal)
   requireFixture(output.includes(`test ${name} ... ok`) && /test result: ok\. 1 passed; 0 failed; 0 ignored;/.test(output), 'NATIVE_TLS_TEST_NOT_EXECUTED')
+  return ['cargo', ...cargoArgs]
 }
 
 export async function main(args = process.argv.slice(2)) {
   requireFixture(args.length === 0 || (args.length === 1 && args[0] === '--prepare-only'), 'ARGUMENTS_INVALID')
   const prepareOnly = args[0] === '--prepare-only'
+  // Live fixtures are CI evidence only. Keep the static preparation path available for review,
+  // but never let a local invocation start Docker or execute native tests.
+  requireFixture(prepareOnly || process.env.GITHUB_ACTIONS === 'true', 'CI_ONLY_LIVE_FIXTURE')
   requireFixture(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0', 'TLS_BYPASS_FORBIDDEN')
   const oldMask = process.umask(0o077)
   const runId = randomUUID().replaceAll('-', '')
   const checks = []
+  const commands = []
   const fixtures = [
     { kind: 'redis', name: `dbstudio-native-tls-redis-${runId}`, image: IMAGES.redis, port: 6379, attempted: false, stopped: false },
     { kind: 'kafka', name: `dbstudio-native-tls-kafka-${runId}`, image: IMAGES.kafka, port: 9093, attempted: false, stopped: false }
   ]
   let evidence
   let failed = false
+  let testsPassed = false
+  let cleanupPassed = true
+  let cancelSignal = null
+  const abortController = new AbortController()
+  const signalHandlers = ['SIGINT', 'SIGTERM', 'SIGHUP'].map((signal) => {
+    const handler = () => {
+      cancelSignal ??= signal
+      abortController.abort()
+    }
+    process.on(signal, handler)
+    return [signal, handler]
+  })
   const check = (name, code = 'OK', passed = true) => checks.push({ name, code, result: passed ? 'passed' : 'failed' })
   try {
+    throwIfAborted(abortController.signal)
     evidence = join(ensureBackups(), `native-secure-${runId}`)
     privateDirectory(evidence)
     const tlsDirectory = join(evidence, 'tls'); privateDirectory(tlsDirectory)
@@ -280,8 +331,11 @@ logfile /dev/null
       privateFile(join(evidence, 'server.properties.template'), kafkaProperties({ port: 9093, password: kafkaPassword, storePassword }))
       check('prepare-only-no-docker-or-cargo')
     } else {
+      throwIfAborted(abortController.signal)
       docker(['info', '--format', '{{.ServerVersion}}'], { code: 'DOCKER_UNAVAILABLE' })
+      await yieldToSignals(abortController.signal)
       for (const fixture of fixtures) {
+        throwIfAborted(abortController.signal)
         const redis = fixture.kind === 'redis'
         const common = ['run', '--detach', '--name', fixture.name, '--label', `${LABEL}=${runId}`,
           // Root reads the host-owned 0700/0600 fixture mount; keep Docker's normal DAC capability.
@@ -302,19 +356,23 @@ logfile /dev/null
           privateFile(join(evidence, 'server.properties'), kafkaProperties({ port: fixture.hostPort, password: kafkaPassword, storePassword }))
           privateFile(join(evidence, 'config.ready'), 'ready\n')
         }
+        await yieldToSignals(abortController.signal)
       }
-      const healthResults = await Promise.allSettled(fixtures.map(healthy))
+      const healthResults = await Promise.allSettled(fixtures.map((fixture) => healthy(fixture, abortController.signal)))
+      throwIfAborted(abortController.signal)
       const unhealthy = healthResults.find((result) => result.status === 'rejected')
       if (unhealthy) throw unhealthy.reason
       check('redis-and-kafka-healthy')
       const ca = readFileSync(caFile)
-      for (const fixture of fixtures) await tlsHandshake(fixture.hostPort, ca)
+      for (const fixture of fixtures) await tlsHandshake(fixture.hostPort, ca, abortController.signal)
+      throwIfAborted(abortController.signal)
       check('verified-tls-handshakes')
       const kafka = fixtures.find((fixture) => fixture.kind === 'kafka')
       currentContainer(kafka, runId)
       docker(['exec', kafka.id, '/opt/kafka/bin/kafka-topics.sh', '--bootstrap-server', '127.0.0.1:19092',
         '--command-config', '/fixture/admin.properties', '--create', '--topic', topic, '--partitions', '1', '--replication-factor', '1'],
       { timeout: 30000, code: 'FIXTURE_TOPIC_CREATE_FAILED' })
+      await yieldToSignals(abortController.signal)
       check('dedicated-topic-created')
       const redis = fixtures.find((fixture) => fixture.kind === 'redis')
       const nativeEnv = { SSL_CERT_FILE: caFile,
@@ -325,7 +383,13 @@ logfile /dev/null
       privateFile(join(evidence, 'native-tests.env'), envText(nativeEnv))
       const env = { ...process.env, ...nativeEnv }
       // Scope fixture trust to these child processes. Never alter the global trust store.
-      for (const test of TESTS) { runNativeTest(test, env); check(test) }
+      for (const test of TESTS) {
+        throwIfAborted(abortController.signal)
+        commands.push(await runNativeTest(test, env, abortController.signal))
+        check(test)
+      }
+      throwIfAborted(abortController.signal)
+      testsPassed = true
     }
   } catch (error) {
     failed = true
@@ -339,12 +403,28 @@ logfile /dev/null
         check(`${fixture.kind}-stopped-and-retained`)
       } catch {
         failed = true
+        cleanupPassed = false
         check(`${fixture.kind}-stopped-and-retained`, 'FIXTURE_STOP_FAILED', false)
       }
     }
-    const report = { checks, fixtures: fixtures.map(({ name, image, stopped }) => ({ name, image, stopped })) }
+    // Docker cleanup is synchronous; yield so a queued signal is recorded before
+    // the authoritative cancellation fields are written and handlers are removed.
+    await yieldToEventLoop()
+    const cancelled = cancelSignal !== null
+    if (cancelled) {
+      failed = true
+      check('cancelled', 'FIXTURE_CANCELLED', false)
+    }
+    const passed = !cancelled && !prepareOnly && testsPassed && cleanupPassed && !failed
+    let report = { checks, commands, testsPassed, cleanupPassed, cancelled, signal: cancelSignal, passed,
+      fixtures: fixtures.map(({ name, image, stopped }) => ({ name, image, stopped })) }
     try { if (evidence) privateFile(join(evidence, 'report.json'), `${JSON.stringify(report, null, 2)}\n`) }
-    catch { failed = true; check('private-report', 'REPORT_WRITE_FAILED', false) }
+    catch {
+      failed = true
+      check('private-report', 'REPORT_WRITE_FAILED', false)
+      report = { ...report, passed: false, checks }
+    }
+    for (const [signal, handler] of signalHandlers) process.removeListener(signal, handler)
     process.umask(oldMask)
     // Never print child output, errors, container env/logs, request bodies or private file contents.
     console.log(JSON.stringify(report, null, 2))

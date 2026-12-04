@@ -5,6 +5,31 @@ use serde_json::{json, Value};
 use std::{collections::HashSet, fs::{self, OpenOptions}, io::{Read, Write}, path::{Path, PathBuf}};
 use uuid::Uuid;
 
+const SECRET_KEY_PREFIX: &str = "dbstudio-native-";
+fn owned_secret_key(key: &str) -> bool {
+    let suffix = key.strip_prefix(SECRET_KEY_PREFIX).unwrap_or("");
+    Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum CredentialState {
+    Persisted,
+    MemoryOnly,
+    CleanupPending,
+}
+impl Default for CredentialState {
+    fn default() -> Self { Self::Persisted }
+}
+impl CredentialState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Persisted => "persisted",
+            Self::MemoryOnly => "memory-only",
+            Self::CleanupPending => "cleanup-pending",
+        }
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SavedConnection {
@@ -12,6 +37,10 @@ pub(crate) struct SavedConnection {
     pub config: ConnectionConfig,
     pub secret_key: String,
     #[serde(default)] pub legacy_secret_requires_reentry: bool,
+    /// Indicates whether the record can be reconnected after a process restart.
+    /// `memory-only` records are never written by a successful add operation.
+    #[serde(default)] pub credential_state: CredentialState,
+    #[serde(default)] pub cleanup_pending_key: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -19,6 +48,9 @@ pub(crate) struct ConnectionsFile {
     pub schema_version: u32,
     pub connections: Vec<SavedConnection>,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CredentialCleanupFile { schema_version: u32, keys: Vec<String> }
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Library {
@@ -62,14 +94,60 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<(), AppE
     fs::rename(&temp, path).map_err(|_| storage_error())?;
     Ok(())
 }
+fn validate_saved_connections(connections: &[SavedConnection]) -> Result<(), AppError> {
+    let mut seen_ids = HashSet::new();
+    let mut seen_secret_keys = HashSet::new();
+    for item in connections {
+        validate_config(&item.config)?;
+        if item.id.is_empty() || item.id.contains('|') || !owned_secret_key(&item.secret_key)
+            || item.credential_state == CredentialState::MemoryOnly
+            || (item.credential_state == CredentialState::CleanupPending && item.cleanup_pending_key.is_none())
+            || (item.credential_state != CredentialState::CleanupPending && item.cleanup_pending_key.is_some())
+            || !seen_ids.insert(item.id.clone()) || !seen_secret_keys.insert(item.secret_key.clone()) {
+            return Err(storage_error())
+        }
+        if let Some(key) = item.cleanup_pending_key.as_deref() {
+            if !owned_secret_key(key) || (key != item.secret_key && !seen_secret_keys.insert(key.to_owned())) {
+                return Err(storage_error())
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_credential_option_key(normalized: &str) -> bool {
+    // Connection options may contain server-local paths and public identifiers, so
+    // preserve the supported SSH key path, SSH host-key fingerprint, and Redis key
+    // filter. Other key-bearing names are rejected: values like accessKey,
+    // encryptionKey, or privateKeyPem must never reach config/summary serialization.
+    if ["sshprivatekey", "sshhostkeysha256", "keypattern"].contains(&normalized) { return false; }
+    if ["pass", "dbpass", "sshpass", "mysqlpass", "postgrespass", "pgpass", "userpass", "clientpass"].contains(&normalized)
+        || normalized.ends_with("pwd") {
+        return true;
+    }
+    [
+        "password", "passwd", "passphrase", "passcode", "token", "secret", "credential",
+        "authorization", "authheader", "cookie", "key",
+    ].iter().any(|marker| normalized.contains(*marker))
+}
+fn is_private_key_material(value: &str) -> bool {
+    let trimmed = value.trim_start();
+    (trimmed.contains("-----BEGIN") && trimmed.contains("PRIVATE KEY-----"))
+        || trimmed.to_ascii_lowercase().starts_with("putty-user-key-file-")
+        || trimmed.contains("BEGIN SSH2 ENCRYPTED PRIVATE KEY")
+}
+
 pub(crate) fn validate_config(config: &ConnectionConfig) -> Result<(), AppError> {
     if config.name.trim().is_empty() || config.dialect_id.trim().is_empty() || config.name.len() > 1024 {
         return Err(AppError::invalid("连接名称或方言无效"))
     }
     for (key, value) in &config.options {
         let normalized = key.to_ascii_lowercase().replace(['_', '-'], "");
-        if ["password", "dbpassword", "sshpassword", "sshpassphrase", "token", "accesstoken", "apikey", "secret", "privatekeydata"].contains(&normalized.as_str()) {
+        if is_credential_option_key(&normalized) {
             return Err(AppError::invalid("机密参数必须使用独立凭据通道"))
+        }
+        if normalized == "sshprivatekey" && value.as_str().is_some_and(is_private_key_material) {
+            return Err(AppError::invalid("SSH私钥选项必须是文件路径，私钥内容必须使用独立凭据通道"))
         }
         if !value.is_string() && !value.is_number() && !value.is_boolean() { return Err(AppError::invalid("连接参数必须是字符串、数字或布尔值")) }
     }
@@ -90,11 +168,7 @@ pub(crate) fn load_connections(base: &Path, legacy_dir: Option<&Path>) -> Result
     if let Some(value) = read_json(&v2)? {
         let file: ConnectionsFile = serde_json::from_value(value).map_err(|_| storage_error())?;
         if file.schema_version != 2 { return Err(storage_error()) }
-        let mut seen = HashSet::new();
-        for item in &file.connections {
-            validate_config(&item.config)?;
-            if item.id.is_empty() || item.id.contains('|') || item.secret_key.is_empty() || !seen.insert(item.id.clone()) { return Err(storage_error()) }
-        }
+        validate_saved_connections(&file.connections)?;
         let legacy = file.connections.iter().any(|item| item.legacy_secret_requires_reentry);
         return Ok((file.connections, migration_status(false, legacy)))
     }
@@ -107,6 +181,7 @@ pub(crate) fn load_connections(base: &Path, legacy_dir: Option<&Path>) -> Result
     // 仅检查旧密文文件存在，不读取其内容，也绝不尝试跨框架解密。
     let has_old_secrets = regular_file(&source.join("secrets.json"))?;
     let mut seen = HashSet::new();
+    let mut seen_secret_keys = HashSet::new();
     let mut connections = Vec::new();
     for entry in entries {
         let id = entry.get("id").and_then(Value::as_str).filter(|id| !id.is_empty() && !id.contains('|')).ok_or_else(storage_error)?;
@@ -114,8 +189,13 @@ pub(crate) fn load_connections(base: &Path, legacy_dir: Option<&Path>) -> Result
         let config: ConnectionConfig = serde_json::from_value(entry.get("config").cloned().ok_or_else(storage_error)?).map_err(|_| storage_error())?;
         validate_config(&config)?;
         let legacy_secret_requires_reentry = has_old_secrets && config.dialect_id != "sqlite";
-        connections.push(SavedConnection { id: id.into(), config, secret_key: format!("dbstudio-native-{}", Uuid::new_v4()), legacy_secret_requires_reentry });
+        let secret_key = loop {
+            let candidate = format!("{SECRET_KEY_PREFIX}{}", Uuid::new_v4());
+            if seen_secret_keys.insert(candidate.clone()) { break candidate; }
+        };
+        connections.push(SavedConnection { id: id.into(), config, secret_key, legacy_secret_requires_reentry, credential_state: CredentialState::Persisted, cleanup_pending_key: None });
     }
+    validate_saved_connections(&connections)?;
     let legacy = connections.iter().any(|item| item.legacy_secret_requires_reentry);
     write_json(&v2, &ConnectionsFile { schema_version: 2, connections: connections.clone() })?;
     Ok((connections, migration_status(true, legacy)))
@@ -125,7 +205,30 @@ fn migration_status(imported: bool, legacy: bool) -> Value {
         "warnings": if legacy { vec!["旧版Electron密文无法由原生核心解密，请重新录入凭据；旧文件已保留"] } else { Vec::<&str>::new() }})
 }
 pub(crate) fn save_connections(base: &Path, connections: &[SavedConnection]) -> Result<(), AppError> {
-    write_json(&base.join("connections-v2.json"), &ConnectionsFile { schema_version: 2, connections: connections.to_vec() })
+    // Memory-only credentials are deliberately absent from durable storage. The live
+    // state may still contain such a record so the current process can use it, but a
+    // later config update must not turn that record into a restart-visible connection.
+    let persisted = connections.iter()
+        .filter(|connection| connection.credential_state != CredentialState::MemoryOnly)
+        .cloned()
+        .collect::<Vec<_>>();
+    write_json(&base.join("connections-v2.json"), &ConnectionsFile { schema_version: 2, connections: persisted })
+}
+pub(crate) fn load_credential_cleanup_keys(base: &Path) -> Result<Vec<String>, AppError> {
+    let Some(value) = read_json(&base.join("credential-cleanup-v1.json"))? else { return Ok(Vec::new()) };
+    let file: CredentialCleanupFile = serde_json::from_value(value).map_err(|_| storage_error())?;
+    if file.schema_version != 1 || file.keys.iter().any(|key| !owned_secret_key(key))
+        || file.keys.iter().collect::<HashSet<_>>().len() != file.keys.len() {
+        return Err(storage_error());
+    }
+    Ok(file.keys)
+}
+pub(crate) fn save_credential_cleanup_keys(base: &Path, keys: &[String]) -> Result<(), AppError> {
+    if keys.iter().any(|key| !owned_secret_key(key))
+        || keys.iter().collect::<HashSet<_>>().len() != keys.len() {
+        return Err(storage_error());
+    }
+    write_json(&base.join("credential-cleanup-v1.json"), &CredentialCleanupFile { schema_version: 1, keys: keys.to_vec() })
 }
 pub(crate) fn load_library(base: &Path, legacy_dir: Option<&Path>) -> Result<(Library, bool, bool), AppError> {
     if let Some(value) = read_json(&base.join("sql-library-v2.json"))? {
@@ -209,8 +312,11 @@ mod tests {
         // 键名先归一化（小写、去掉 _ 与 -）再比对，任何拼写都不应绕过。
         for key in [
             "password", "Password", "DB_PASSWORD", "dbPassword", "DB-PASSWORD",
-            "ssh_password", "sshPassphrase", "token", "accessToken", "ACCESS-TOKEN",
-            "apiKey", "API_KEY", "secret", "privateKeyData",
+            "ssh_password", "sshPassphrase", "pass", "pwd", "passwd", "token", "accessToken", "ACCESS-TOKEN",
+            "refreshToken", "clientSecret", "apiKey", "API_KEY", "secret", "credential", "credentials",
+            "privateKey", "privateKeyData", "privateKeyPem", "clientPrivateKey", "dbPass",
+            "accessKey", "secretKey", "authToken", "apiSecret", "saslPassword", "encryptionKey", "signingKey",
+            "passcode", "authorization", "authHeader", "cookie", "dbPwd", "sshPwd", "redisPwd",
         ] {
             let options = options_of(&[(key, json!("hunter2"))]);
             assert!(validate_config(&config("ok", "sqlite", options)).is_err(),
@@ -220,8 +326,38 @@ mod tests {
 
     #[test]
     fn validate_config_allows_ordinary_options() {
-        let options = options_of(&[("host", json!("127.0.0.1")), ("port", json!(3306)), ("ssl", json!(true))]);
+        let options = options_of(&[("host", json!("127.0.0.1")), ("port", json!(3306)), ("ssl", json!(true)), ("sshPrivateKey", json!("/private/key.pem")), ("sshHostKeySha256", json!("SHA256:synthetic")), ("keyPattern", json!("*"))]);
         assert!(validate_config(&config("ok", "mysql", options)).is_ok());
+    }
+
+    #[test]
+    fn saved_connections_require_core_owned_unique_secret_keys_and_consistent_state() {
+        let saved = |id: &str, secret_key: String, credential_state: CredentialState, cleanup_pending_key: Option<String>| SavedConnection {
+            id: id.into(), config: config(id, "postgresql", Map::new()), secret_key,
+            legacy_secret_requires_reentry: false, credential_state, cleanup_pending_key,
+        };
+        let live_key = format!("dbstudio-native-{}", Uuid::new_v4());
+        assert!(validate_saved_connections(&[saved("a", live_key.clone(), CredentialState::Persisted, None)]).is_ok());
+        assert!(validate_saved_connections(&[saved("a", "external-secret-key".into(), CredentialState::Persisted, None)]).is_err());
+        assert!(validate_saved_connections(&[saved("a", live_key.clone(), CredentialState::CleanupPending, None)]).is_err());
+        assert!(validate_saved_connections(&[saved("a", live_key.clone(), CredentialState::Persisted, Some("external-secret-key".into()))]).is_err());
+        assert!(validate_saved_connections(&[saved("a", live_key.clone(), CredentialState::MemoryOnly, None)]).is_err());
+
+        let other_key = format!("dbstudio-native-{}", Uuid::new_v4());
+        let cleanup_owner = saved("a", live_key.clone(), CredentialState::CleanupPending, Some(other_key.clone()));
+        let other_owner = saved("b", other_key, CredentialState::Persisted, None);
+        assert!(validate_saved_connections(&[cleanup_owner, other_owner]).is_err());
+    }
+
+    #[test]
+    fn validate_config_rejects_private_key_contents_in_path_option() {
+        for material in [
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic-private-material\n-----END OPENSSH PRIVATE KEY-----",
+            "PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nPrivate-Lines: 1\nsynthetic-private-material",
+        ] {
+            let options = options_of(&[("sshPrivateKey", json!(material))]);
+            assert!(validate_config(&config("ok", "mysql", options)).is_err());
+        }
     }
 
     #[test]

@@ -49,6 +49,8 @@ jobs:
           -shellcheck= -pyflakes=
           .github/workflows/verify.yml
           .github/workflows/native-verify.yml
+          .github/workflows/release.yml
+          .github/workflows/macos-installed-candidate.yml
           .github/workflows/windows-mysql-acceptance.yml
           .github/workflows/windows-installed-candidate.yml
       - name: Select checks from the complete Git diff

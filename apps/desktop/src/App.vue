@@ -118,10 +118,9 @@ function requestExplain(script = sqlController.value?.currentStatement() ?? wb.s
   } catch (cause) { wb.setStatus(errorText(cause), true) }
 }
 /**
- * 打开一个 .sql 文件并送入既有的脚本执行链路。
+ * 打开一个 .sql 文件到编辑器。
  *
- * 只做"读文件 + 填入编辑器"：拆分、参数绑定、逐条执行、错误处理全部复用 executeScript，
- * 因此文件执行与手输脚本的行为完全一致。
+ * 这里只读取并填入编辑器，绝不自动执行；用户需要审阅内容后显式点击执行。
  */
 async function openSqlFile() {
   const connectionId = wb.currentConnectionId.value
@@ -230,7 +229,7 @@ onBeforeUnmount(() => unlisten?.())
     <div v-if="wb.migrationWarning.value" class="warning" role="status">{{ wb.migrationWarning.value }}</div>
     <main class="workspace" :inert="exitBusy || undefined">
       <aside class="tree-pane"><div class="pane-toolbar"><span>数据库导航</span><span class="spacer" /><button id="btn-refresh" :disabled="operationLocked" @click="wb.attempt(wb.refreshConnections)">刷新</button><button id="btn-open-sql" :disabled="operationLocked" @click="openSqlFile">打开 SQL 文件</button></div><input v-model="treeSearch" class="tree-search" aria-label="筛选已加载对象" placeholder="筛选已加载对象…" /><div id="tree-rows" class="tree-content metadata-tree-host"><MetadataTree ref="metadataController" :workbench="wb" :search="treeSearch" @admin="(connectionId, node) => (mysqlAdmin = { connectionId, node })" /></div>
-        <div v-if="selectedConnection" class="connection-summary"><strong>{{ selectedConnection.name }}</strong><span class="muted">{{ selectedConnection.dialectId }} · {{ selectedConnection.connected ? '已连接' : '未连接' }}</span><p v-if="selectedConnection.secretStored === false" class="warning">密码未保存，请编辑连接重新录入。</p><div class="connection-actions"><button :disabled="operationLocked" @click="connectionEditor = selectedConnection">编辑</button><button v-if="selectedConnection.connected" :disabled="operationLocked" @click="wb.attempt(() => wb.disconnect(selectedConnection!.id))">断开</button><button v-else :disabled="operationLocked" @click="wb.attempt(() => wb.connect(selectedConnection!.id))">连接</button><button :disabled="operationLocked" @click="wb.attempt(() => wb.remove(selectedConnection!.id))">删除</button></div></div>
+        <div v-if="selectedConnection" class="connection-summary"><strong>{{ selectedConnection.name }}</strong><span class="muted">{{ selectedConnection.dialectId }} · {{ selectedConnection.connected ? '已连接' : '未连接' }}</span><p v-for="warning in selectedConnection.warnings ?? []" :key="warning" class="warning">{{ warning }}</p><p v-if="selectedConnection.secretStored === false && !(selectedConnection.warnings?.length)" class="warning">密码未保存，请编辑连接重新录入。</p><div class="connection-actions"><button :disabled="operationLocked" @click="connectionEditor = selectedConnection">编辑</button><button v-if="selectedConnection.connected" :disabled="operationLocked" @click="wb.attempt(() => wb.disconnect(selectedConnection!.id))">断开</button><button v-else :disabled="operationLocked" @click="wb.attempt(() => wb.connect(selectedConnection!.id))">连接</button><button :disabled="operationLocked" @click="wb.attempt(() => wb.remove(selectedConnection!.id))">删除</button></div></div>
       </aside>
       <section class="editor-pane">
         <nav class="sql-editor-tabs" aria-label="SQL 编辑标签">

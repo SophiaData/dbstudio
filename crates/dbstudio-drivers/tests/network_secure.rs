@@ -9,6 +9,17 @@ const PREFIX: &str = "DBSTUDIO_NATIVE_SECURE_";
 fn setting(name: &str) -> String {
     env::var(format!("{PREFIX}{name}")).expect("dedicated secure fixture environment is required")
 }
+fn private_directory(path: &Path) {
+    assert!(path.is_absolute(), "fixture evidence path must be absolute");
+    let metadata = path.symlink_metadata().expect("fixture evidence directory required");
+    assert!(metadata.is_dir() && !metadata.file_type().is_symlink(), "fixture evidence directory must be a regular directory");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700, "fixture evidence directory must be private");
+    }
+    assert_eq!(path.canonicalize().expect("fixture evidence directory must resolve").as_path(), path, "fixture evidence path must not use symlink aliases");
+}
 fn positive_port(name: &str) -> u16 {
     let port = setting(name).parse::<u16>().expect("dedicated fixture port must be valid");
     assert!(port > 0, "dedicated fixture port must be positive");
@@ -37,8 +48,13 @@ impl Fixture {
         let ssh_user = format!("sx_{}", &run_id[..12]);
         assert!(setting("SSH_USER") == ssh_user, "only the synthetic SSH user is allowed");
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("workspace path required");
-        let directory = workspace.join("backups").join(format!("native-sql-secure-{run_id}"));
+        let evidence_root = env::var_os("RUNNER_TEMP")
+            .map(|temp| PathBuf::from(temp).join("dbstudio-native-sql-secure-evidence"))
+            .unwrap_or_else(|| workspace.join("backups"));
+        private_directory(&evidence_root);
+        let directory = evidence_root.join(format!("native-sql-secure-{run_id}"));
         assert!(PathBuf::from(setting("DIR")) == directory, "fixture path must be this run's dedicated evidence directory");
+        private_directory(&directory);
         let ca = directory.join("tls/ca.crt");
         let wrong_ca = directory.join("tls/wrong-ca.crt");
         for (key, path) in [("CA_FILE", &ca), ("WRONG_CA_FILE", &wrong_ca)] {
@@ -220,15 +236,25 @@ fn direct_tls(pg: bool) {
     rejected(&fixture, &wrong_ca, &secrets, &["connection_failed"]);
     println!("NATIVE_SECURE_STAGE=system_roots");
     let mut system_roots = config.clone(); system_roots.options.remove("sslrootcert");
-    rejected(&fixture, &system_roots, &secrets, &["connection_failed"]);
+    rejected(&fixture, &system_roots, &secrets, &["invalid-argument"]);
     // Same endpoint with a reachable name deliberately absent from the trusted certificate.
     // A require control proves that DNS/IPv6/forwarding failure cannot make this negative pass.
     let mut wrong_name = config.clone(); wrong_name.options.insert("host".into(), json!("localhost"));
     let mut reachable = wrong_name.clone(); reachable.options.insert("sslmode".into(), json!("require"));
+    // Require intentionally does not validate the certificate, so do not carry
+    // verify-full's CA option into this transport-only control connection.
+    reachable.options.remove("sslrootcert");
     println!("NATIVE_SECURE_STAGE=hostname_reachability");
     let mut control = connect(&fixture, &reachable, &secrets);
     assert_transport(control.as_mut(), pg, true);
     control.disconnect().expect("hostname control disconnect must succeed");
+    // Verify-ca validates only the configured CA; hostname validation is deliberately disabled.
+    if pg {
+        let mut ca_only = wrong_name.clone(); ca_only.options.insert("sslmode".into(), json!("verify-ca"));
+        let mut control = connect(&fixture, &ca_only, &secrets);
+        assert_transport(control.as_mut(), true, true);
+        control.disconnect().expect("verify-ca control disconnect must succeed");
+    }
     println!("NATIVE_SECURE_STAGE=hostname_rejection");
     rejected(&fixture, &wrong_name, &secrets, &["connection_failed"]);
     println!("NATIVE_SECURE_STAGE=cancellation");
@@ -256,10 +282,18 @@ fn pinned_ssh(pg: bool) {
         rejected(&fixture, &wrong_ca, &secrets, &["connection_failed"]);
         let mut wrong_name = config.clone(); wrong_name.options.insert("host".into(), json!("pg-wrong-name"));
         let mut reachable = wrong_name.clone(); reachable.options.insert("sslmode".into(), json!("require"));
+        // Require intentionally does not validate the certificate, so do not carry
+        // verify-full's CA option into this transport-only control connection.
+        reachable.options.remove("sslrootcert");
         println!("NATIVE_SECURE_STAGE=hostname_reachability");
         let mut control = connect(&fixture, &reachable, &secrets);
         assert_transport(control.as_mut(), true, true);
         control.disconnect().expect("SSH hostname control disconnect must succeed");
+        // Verify-ca validates only the configured CA; hostname validation is deliberately disabled.
+        let mut ca_only = wrong_name.clone(); ca_only.options.insert("sslmode".into(), json!("verify-ca"));
+        let mut control = connect(&fixture, &ca_only, &secrets);
+        assert_transport(control.as_mut(), true, true);
+        control.disconnect().expect("SSH verify-ca control disconnect must succeed");
         println!("NATIVE_SECURE_STAGE=hostname_rejection");
         rejected(&fixture, &wrong_name, &secrets, &["connection_failed"]);
     }

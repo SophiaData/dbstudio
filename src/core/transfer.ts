@@ -116,6 +116,10 @@ export interface TransferProgress {
   readonly batches: number
   /** 失败/取消原因；其它状态为 undefined。 */
   readonly message?: string
+  /** 任务自有 partial 的清理结果。 */
+  readonly partialCleanup?: 'not-created' | 'removed' | 'retained'
+  /** 仅当 partial 无法安全清理时提供窄范围告警。 */
+  readonly cleanupWarning?: string
   /** 目标文件路径（任务创建时确定，便于 UI 显示进度时告知写到哪里）。 */
   readonly destinationPath: string
   /** 一致性语义，恒为 'live-paged'（见文件头说明）。 */
@@ -204,6 +208,8 @@ export interface TransferResult {
   readonly destinationPath: string
   /** 成功时的最终路径；失败/取消为 undefined。 */
   readonly committedPath?: string
+  readonly partialCleanup?: 'not-created' | 'removed' | 'retained'
+  readonly cleanupWarning?: string
   readonly message?: string
 }
 
