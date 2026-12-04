@@ -114,6 +114,9 @@ export function splitStatements(
   let bracketIdentifier = false
   let i = 0
 
+  const atMysqlTerminator = (offset: number): boolean =>
+    rules.supportsDelimiterDirectives === true && sql.startsWith(activeTerminator, offset)
+
   const pushSegment = (end: number): void => {
     if (!segmentHasCode) return
     const raw = sql.slice(segmentStart, end)
@@ -296,14 +299,10 @@ export function splitStatements(
       }
     }
 
-    if (isWordStart(ch)) {
+    if (isWordStart(ch) && !(blockStack.length === 0 && atMysqlTerminator(i))) {
       const wordStart = i
       i += 1
-      while (
-        i < sql.length &&
-        isWordPart(sql[i] as string) &&
-        !(rules.supportsDelimiterDirectives === true && sql.startsWith(activeTerminator, i))
-      ) i += 1
+      while (i < sql.length && isWordPart(sql[i] as string) && !atMysqlTerminator(i)) i += 1
       const word = sql.slice(wordStart, i).toLowerCase()
       segmentHasCode = true
 
@@ -319,7 +318,9 @@ export function splitStatements(
           const suffix = sql.slice(i).match(/^(\s*)(if|loop|while|repeat|case)\b/i)
           const suffixWord = suffix?.[2]?.toLowerCase()
           const top = blockStack.at(-1)
-          if (suffixWord !== undefined) {
+          // An unmatched suffix can itself be the delimiter following the outer END.
+          const suffixStartsTerminator = suffix !== null && atMysqlTerminator(i + suffix[1]!.length)
+          if (suffixWord !== undefined && (top === suffixWord || !suffixStartsTerminator)) {
             if (top === suffixWord) blockStack.pop()
             // Consume END IF / END LOOP / END WHILE / END REPEAT / END CASE as one
             // closing token; otherwise the suffix would be mistaken for a new IF

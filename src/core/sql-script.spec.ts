@@ -123,6 +123,22 @@ describe('SQL 脚本切分', () => {
     ])
   })
 
+  test.each(['GO', '_done', 'IF'])('MySQL 识别独立及紧跟 END 的分隔符 %s', (delimiter) => {
+    const query = `SELECT '${delimiter}', \`${delimiter}\` /* ${delimiter} */ # ${delimiter}`
+    const routine = 'CREATE PROCEDURE p() BEGIN\n  IF 1 THEN SELECT 1; END IF;\nEND'
+    const script = [
+      `DELIMITER ${delimiter}`,
+      query,
+      delimiter,
+      routine + delimiter,
+      'DELIMITER ;',
+      'SELECT 2;'
+    ].join('\n')
+    const statements = splitStatements(script, MYSQL_SCRIPT_RULES)
+    expect(statements.map((item) => item.sql)).toEqual([query, routine, 'SELECT 2'])
+    expect(statements[1]?.endOffset).toBe(script.indexOf(routine) + routine.length)
+  })
+
   test('MySQL IF、LOOP、WHILE、REPEAT 与 CASE 块不会被内部终止符误切', () => {
     const statements = splitStatements([
       'DELIMITER //',
