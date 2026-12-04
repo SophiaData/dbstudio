@@ -27,7 +27,8 @@ test('rejects ignored tests, duplicate names, unrelated tests and inconsistent s
 })
 test('the live fixture gates its passing state on captured test output', () => {
   const source = readFileSync(new URL('./native-database-fixture.mjs', import.meta.url), 'utf8')
-  assert.match(source, /assertNativeTestsExecuted\(output,\s*\[/)
-  assert.ok(source.indexOf('assertNativeTestsExecuted(output,') < source.indexOf('passed = true'))
+  assert.match(source, /assertNativeTestsExecuted\((?:output|buffer|result\.output),\s*(?:expectedNames|\[/)
+  const gateCall = source.match(/assertNativeTestsExecuted\((?:output|buffer|result\.output),/)
+  assert.ok(gateCall && gateCall.index < source.indexOf('passed = true'))
   assert.match(source, /child\.stdout\.on\('data'/)
 })
