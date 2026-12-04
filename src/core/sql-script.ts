@@ -299,7 +299,11 @@ export function splitStatements(
     if (isWordStart(ch)) {
       const wordStart = i
       i += 1
-      while (i < sql.length && isWordPart(sql[i] as string)) i += 1
+      while (
+        i < sql.length &&
+        isWordPart(sql[i] as string) &&
+        !(rules.supportsDelimiterDirectives === true && sql.startsWith(activeTerminator, i))
+      ) i += 1
       const word = sql.slice(wordStart, i).toLowerCase()
       segmentHasCode = true
 

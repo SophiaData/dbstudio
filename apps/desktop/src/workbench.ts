@@ -635,7 +635,7 @@ export function useWorkbench() {
     const targetOffset = (pageNumber - 1) * size
     if (!Number.isSafeInteger(targetOffset)) throw new Error('页码超出可跳转范围')
     if (targetOffset === tab.page.offset) return
-    if (!(await guardLocal(tab, '跳转结果页'))) return
+    if (tab.dirty.size && !(await guardLocal(tab, '跳转结果页'))) return
     await fetchTabPage(tab, targetOffset, size)
   }
   async function changePageSize(tab: ResultTab, size: number) {

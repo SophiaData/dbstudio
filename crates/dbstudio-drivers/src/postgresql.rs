@@ -222,7 +222,7 @@ fn parse_with_clause(tokens:&[SqlToken],start:usize,end:usize)->Option<(bool,usi
 /// the command tag reports only the outer statement while RETURNING rows report only its result.
 fn with_query_info(sql:&str)->Option<(bool,String)>{
     let tokens=sql_tokens(sql);let(changed,main)=parse_with_clause(&tokens,0,tokens.len())?;
-    let keyword=tokens.get(main).and_then(|token|if let SqlToken::Word(word)=token{Some(word.clone())})?;Some((changed,keyword))
+    let keyword=tokens.get(main).and_then(|token|if let SqlToken::Word(word)=token{Some(word.clone())}else{None})?;Some((changed,keyword))
 }
 fn validate_read_query(sql:&str)->DriverResult<()> {
     let tokens=sql_tokens(sql);let first=tokens.first().and_then(|token|if let SqlToken::Word(word)=token{Some(word.as_str())}else{None}).unwrap_or("");
