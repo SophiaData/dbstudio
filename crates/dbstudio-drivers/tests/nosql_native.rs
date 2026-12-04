@@ -131,28 +131,35 @@ fn redis_native_browses_raw_ids_and_never_reads_values_or_runs_commands() {
 
 #[test]
 fn redis_native_key_identity_is_opaque_and_collision_free_for_binary_names() {
-    let keys = vec![
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let mut keys = vec![
         vec![0xff],
+        br"\xff".to_vec(), // Same display name as the binary key above, but different bytes.
         b"a\xff".to_vec(),
         vec![0],
         Vec::new(),
         b"a:b".to_vec(),
         b"a\\b".to_vec(),
     ];
-    let fixture = redis_fixture(keys, Arc::new(Mutex::new(Vec::new())), None);
+    let fixture = redis_fixture(keys.clone(), Arc::new(Mutex::new(Vec::new())), None);
     let mut driver = redis::connect(&config("redis", json!({"host":"127.0.0.1","port":fixture.port})), &SecretMap::new()).unwrap();
     let nodes = driver.call("listChildren", vec![json!("db:0")]).unwrap();
     let ids: Vec<&str> = nodes.as_array().unwrap().iter().map(|node| node["id"].as_str().unwrap()).collect();
     let names: Vec<&str> = nodes.as_array().unwrap().iter().map(|node| node["name"].as_str().unwrap()).collect();
-    assert_eq!(ids, vec!["key:0:", "key:0:YQBi", "key:0:YQG_", "key:0:YVxi", "key:0:AA", "key:0:_w"]);
-    assert_eq!(names, vec!["", "a:b", "a\\b", "a\\xff", "\\x00", "\\xff"]);
+    let decoded: Vec<_> = ids.iter()
+        .map(|id| URL_SAFE_NO_PAD.decode(id.strip_prefix("key:0:").unwrap()).unwrap())
+        .collect();
+    keys.sort();
+    assert_eq!(decoded, keys);
+    assert_eq!(names, vec!["", "\0", "a:b", r"a\b", r"a\xff", r"\xff", r"\xff"]);
     assert_eq!(ids.len(), ids.iter().collect::<std::collections::BTreeSet<_>>().len());
     assert_eq!(driver.call("listChildren", vec![json!("key:0:YVxi")]).unwrap(), json!([]));
     assert_eq!(driver.call("listChildren", vec![json!("key:0:a:b")]).unwrap_err().code, "invalid-argument");
     driver.disconnect().unwrap();
 }
 
-
+#[test]
+fn redis_native_caps_key_browsing_and_reports_truncation() {
     let fixture = redis_fixture((0..601).map(|i| format!("key-{i:04}").into_bytes()).collect(), Arc::new(Mutex::new(Vec::new())), None);
     let mut driver = redis::connect(&config("redis", json!({"host":"localhost","port":fixture.port})), &SecretMap::new()).unwrap();
     let nodes = driver.call("listChildren", vec![json!("db:0")]).unwrap();

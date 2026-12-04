@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFileSync } from 'node:fs'
-import { assertNativeTestsExecuted } from './native-test-output.mjs'
+import { assertManagementTestsExecuted, assertNativeTestsExecuted, createCargoOutputCapture } from './native-test-output.mjs'
 
 const names = ['postgresql_native_factory_lifecycle', 'mysql_native_factory_lifecycle']
 const summary = (passed, ignored = 0) => `test result: ok. ${passed} passed; 0 failed; ${ignored} ignored; 0 measured; 0 filtered out; finished in 0.01s\n`
@@ -25,10 +25,23 @@ test('rejects ignored tests, duplicate names, unrelated tests and inconsistent s
     lines,
   ]) assert.throws(() => assertNativeTestsExecuted(output, names))
 })
+test('rejects a passing MySQL suite if a test reported a missing fixture on stderr', () => {
+  const capture = createCargoOutputCapture()
+  capture.append('stdout', `test index_ddl_adds_replaces_and_drops_real_indexes ... ok\n${summary(1)}`)
+  const check = () => assertManagementTestsExecuted({ code: 0, ...capture.snapshot() })
+  check()
+  capture.append('stderr', '跳')
+  capture.append('stderr', '过：未设置 PARTITION_TEST_HOST\n')
+  capture.append('stderr', 'x'.repeat(65536))
+  assert.throws(check, /MySQL 管理测试被跳过/)
+})
+
 test('the live fixture gates its passing state on captured test output', () => {
   const source = readFileSync(new URL('./native-database-fixture.mjs', import.meta.url), 'utf8')
-  assert.match(source, /assertNativeTestsExecuted\((?:output|buffer|result\.output),\s*(?:expectedNames|\[/)
-  const gateCall = source.match(/assertNativeTestsExecuted\((?:output|buffer|result\.output),/)
-  assert.ok(gateCall && gateCall.index < source.indexOf('passed = true'))
-  assert.match(source, /child\.stdout\.on\('data'/)
+  const reportPassed = source.indexOf("publicStatus('network_live', 'passed', 2)")
+  assert.ok(reportPassed >= 0, 'network_live 必须上报两项测试通过')
+  const beforeReport = source.slice(0, reportPassed)
+  assert.match(beforeReport, /child\.stdout\.on\('data'/)
+  assert.match(beforeReport, /assertNativeTestsExecuted\(\s*result\.output,\s*\[\s*'postgresql_native_factory_lifecycle',\s*'mysql_native_factory_lifecycle'\s*,?\s*\]\s*\)/)
+  assert.ok(source.indexOf('passed = true') > reportPassed, '夹具整体通过前必须上报 network_live 结果')
 })

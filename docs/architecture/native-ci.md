@@ -31,14 +31,11 @@ node scripts/native-secure-fixture.mjs
 node scripts/native-sql-secure-fixture.mjs
 ```
 
-三个脚本顺序执行，限制同时运行的数据库占用，Cargo 并发限制为 2。
+完整验收按顺序执行这三个脚本，以限制同时运行的数据库数量。该 job 设置 `CARGO_BUILD_JOBS=1` 和 `RUST_TEST_THREADS=1`。
 
-`native-database-fixture.mjs` 在用 MySQL 夹具跑完 `network_live` 之后，会用同一夹具的真库连接
-逐个执行 11 个 MySQL 管理与诊断测试（分区、索引、会话、事件、用户权限、对象源码、搜索、
-血缘、脚本执行）。这些测试在缺少 `PARTITION_TEST_*` 时会打印"跳过"并直接 return——
-统计里仍然是 passed，`ignored` 也仍是 0，因此 cargo 退出码 0 **不能**作为已执行证据。
-夹具对每个测试同时要求三条：退出码为 0、输出含 `test ... ok`、且不含"跳过"标记；
-为此 cargo 测试必须带 `--nocapture`，否则跳过路径的 stderr 不会到达断言。没有使用 `--prepare-only`、跳过测试或零匹配结果来代替真实验收。fixture 自行生成随机凭据和短期测试证书，只停止并保留经过本次运行 label/不可变 ID 校验的容器；workflow 不执行容器删除、磁盘清理或日志导出。
+`native-database-fixture.mjs` 只有在 Cargo 输出中核实 `postgresql_native_factory_lifecycle` 和 `mysql_native_factory_lifecycle` 均已执行，且唯一一条汇总为 2 passed、0 failed、0 ignored 后，才上报 `network_live` 通过。
+
+同一 MySQL 夹具还会执行 11 个管理与诊断测试套件（分区、索引、会话、事件、用户权限、对象源码、搜索、血缘、脚本执行）。缺少 `PARTITION_TEST_*` 时，测试可能向 stderr 打印「跳过」后直接返回；Cargo 仍把它计为 passed。夹具用 `--nocapture` 收集 stdout 和 stderr，除了要求退出码为 0、出现 `test ... ok` 和无失败或忽略的成功汇总，也会拒绝任何一路曾出现过「跳过」的运行，即使该行已不在诊断末尾。`--prepare-only` 和零匹配结果都不能代替真实验收。fixture 自行生成随机凭据和短期测试证书，只停止并保留经过本次运行 label/不可变 ID 校验的容器；workflow 不执行容器删除、磁盘清理或日志导出。
 
 私有 fixture 文件、证书、环境文件、完整 backups 目录和 container inspect/log 内容不上传为 CI artifact。失败通过命令退出码使对应 job 失败，不能因为没有上传诊断而把失败标记为成功。生产 OS keyring、真实外部账号及远程部署另行验收，不能从该 workflow 的 synthetic fixture 结果推导。
 

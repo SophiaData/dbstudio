@@ -5,7 +5,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { assertNativeTestsExecuted } from './native-test-output.mjs'
+import { assertManagementTestsExecuted, assertNativeTestsExecuted, createCargoOutputCapture } from './native-test-output.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const args = process.argv.slice(2)
@@ -62,7 +62,8 @@ function runCargoCapture(args, env, timeoutMs) {
       detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe']
     })
-    let output = '', diagnostics = '', timedOut = false, settled = false, forceTimer
+    const capture = createCargoOutputCapture()
+    let timedOut = false, settled = false, forceTimer
     const kill = (signal) => {
       try {
         if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, signal)
@@ -76,7 +77,7 @@ function runCargoCapture(args, env, timeoutMs) {
       settled = true
       clearTimeout(timer)
       clearTimeout(forceTimer)
-      done({ ...result, output, diagnostics, timedOut })
+      done({ ...result, ...capture.snapshot(), timedOut })
     }
     const timer = setTimeout(() => {
       timedOut = true
@@ -84,9 +85,9 @@ function runCargoCapture(args, env, timeoutMs) {
       forceTimer = setTimeout(() => kill('SIGKILL'), 5000)
     }, timeoutMs)
     child.stdout.setEncoding('utf8')
-    child.stdout.on('data', (chunk) => { output = (output + chunk).slice(-65536) })
+    child.stdout.on('data', (chunk) => capture.append('stdout', chunk))
     child.stderr.setEncoding('utf8')
-    child.stderr.on('data', (chunk) => { diagnostics = (diagnostics + chunk).slice(-65536) })
+    child.stderr.on('data', (chunk) => capture.append('stderr', chunk))
     child.once('error', () => finish({ code: null, signal: null, launchFailed: true }))
     child.once('close', (code, signal) => finish({ code, signal, launchFailed: false }))
   })
@@ -213,18 +214,13 @@ try {
       managementEnv,
       10 * 60 * 1000
     )
-    const buffer = collected.output
-    privateEvidence(`${name}.raw.log`, `${collected.diagnostics}\n${buffer}`)
-    assert.equal(collected.code, 0, `MySQL 管理测试失败：${name}`)
-    // 必须有真实执行：至少一条 "test ... ok"，且不得出现 ignored 计数。
-    assert.match(buffer, /^test [A-Za-z0-9_:]+ \.\.\. ok$/m,
-      `MySQL 管理测试未真正执行（可能因缺少环境变量被跳过）：${name}`)
-    assert.match(buffer, /^test result: ok\. \d+ passed; 0 failed; 0 ignored;/m,
-      `MySQL 管理测试存在跳过或失败：${name}`)
-    // 跳过路径是在测试体内 eprintln 后 return，
-    // 统计里仍然是 passed，所以必须另外排查跳过标记。
-    assert.ok(!buffer.includes('\u8df3\u8fc7'),
-      `MySQL 管理测试被跳过而不是真实执行：${name}`)
+    privateEvidence(`${name}.raw.log`, `${collected.diagnostics}\n${collected.output}`)
+    try {
+      assertManagementTestsExecuted(collected)
+    } catch (error) {
+      publicStatus(name, 'failed', 0, collected.sawSkip ? 'required-tests-not-executed' : 'cargo-or-test-failed')
+      throw error
+    }
     publicStatus(name, 'passed', 1)
   }
   passed = true
