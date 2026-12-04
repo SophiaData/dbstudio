@@ -117,6 +117,15 @@ export function splitStatements(
   const atMysqlTerminator = (offset: number): boolean =>
     rules.supportsDelimiterDirectives === true && sql.startsWith(activeTerminator, offset)
 
+  const atMysqlWordTerminator = (offset: number): boolean => {
+    if (!atMysqlTerminator(offset)) return false
+    const first = activeTerminator[0] as string | undefined
+    // A word-like delimiter may end a word (ENDGO), but must not match the
+    // prefix of a longer identifier (GOTO with DELIMITER GO).
+    const following = sql[offset + activeTerminator.length]
+    return first === undefined || !isWordPart(first) || following === undefined || !isWordPart(following)
+  }
+
   const pushSegment = (end: number): void => {
     if (!segmentHasCode) return
     const raw = sql.slice(segmentStart, end)
@@ -299,10 +308,10 @@ export function splitStatements(
       }
     }
 
-    if (isWordStart(ch) && !(blockStack.length === 0 && atMysqlTerminator(i))) {
+    if (isWordStart(ch) && !(blockStack.length === 0 && atMysqlWordTerminator(i))) {
       const wordStart = i
       i += 1
-      while (i < sql.length && isWordPart(sql[i] as string) && !atMysqlTerminator(i)) i += 1
+      while (i < sql.length && isWordPart(sql[i] as string) && !atMysqlWordTerminator(i)) i += 1
       const word = sql.slice(wordStart, i).toLowerCase()
       segmentHasCode = true
 
@@ -319,7 +328,7 @@ export function splitStatements(
           const suffixWord = suffix?.[2]?.toLowerCase()
           const top = blockStack.at(-1)
           // An unmatched suffix can itself be the delimiter following the outer END.
-          const suffixStartsTerminator = suffix !== null && atMysqlTerminator(i + suffix[1]!.length)
+          const suffixStartsTerminator = suffix !== null && atMysqlWordTerminator(i + suffix[1]!.length)
           if (suffixWord !== undefined && (top === suffixWord || !suffixStartsTerminator)) {
             if (top === suffixWord) blockStack.pop()
             // Consume END IF / END LOOP / END WHILE / END REPEAT / END CASE as one
@@ -337,7 +346,7 @@ export function splitStatements(
     const terminator = rules.supportsDelimiterDirectives === true
       ? activeTerminator
       : terminators.find((candidate) => sql.startsWith(candidate, i))
-    if (terminator !== undefined && sql.startsWith(terminator, i) && blockStack.length === 0) {
+    if (terminator !== undefined && (rules.supportsDelimiterDirectives !== true || atMysqlWordTerminator(i)) && blockStack.length === 0) {
       pushSegment(i)
       resetSegment(i + terminator.length)
       i += terminator.length

@@ -139,6 +139,17 @@ describe('SQL 脚本切分', () => {
     expect(statements[1]?.endOffset).toBe(script.indexOf(routine) + routine.length)
   })
 
+  test('MySQL 字母分隔符不截断更长的标识符', () => {
+    const statements = splitStatements([
+      'DELIMITER GO',
+      'SELECT GOTO;',
+      'SELECT 1GO',
+      'DELIMITER ;',
+      'SELECT 2;'
+    ].join('\n'), MYSQL_SCRIPT_RULES)
+    expect(statements.map((item) => item.sql)).toEqual(['SELECT GOTO;\nSELECT 1', 'SELECT 2'])
+  })
+
   test('MySQL IF、LOOP、WHILE、REPEAT 与 CASE 块不会被内部终止符误切', () => {
     const statements = splitStatements([
       'DELIMITER //',

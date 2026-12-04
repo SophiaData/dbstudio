@@ -151,7 +151,7 @@ fn redis_native_key_identity_is_opaque_and_collision_free_for_binary_names() {
         .collect();
     keys.sort();
     assert_eq!(decoded, keys);
-    assert_eq!(names, vec!["", "\0", "a:b", r"a\b", r"a\xff", r"\xff", r"\xff"]);
+    assert_eq!(names, vec!["", "\0", r"\xff", "a:b", r"a\b", r"a\xff", r"\xff"]);
     assert_eq!(ids.len(), ids.iter().collect::<std::collections::BTreeSet<_>>().len());
     assert_eq!(driver.call("listChildren", vec![json!("key:0:YVxi")]).unwrap(), json!([]));
     assert_eq!(driver.call("listChildren", vec![json!("key:0:a:b")]).unwrap_err().code, "invalid-argument");
