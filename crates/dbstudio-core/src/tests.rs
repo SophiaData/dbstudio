@@ -337,8 +337,7 @@ fn unavailable_os_store_keeps_temporary_secret_only_in_memory() {
     assert_eq!(summary["persisted"], false);
     assert_eq!(summary["credentialState"], "memory-only");
     assert_eq!(summary["secretStored"], false);
-    let persisted = std::fs::read_to_string(base.join("connections-v2.json")).unwrap();
-    assert!(!persisted.contains("synthetic-temporary") && !persisted.contains("synthetic-secret-provider-detail"));
+    assert!(!base.join("connections-v2.json").exists());
     assert!(!serde_json::to_string(&summary).unwrap().contains("synthetic-secret-provider-detail"));
     app.close().unwrap();
 }
