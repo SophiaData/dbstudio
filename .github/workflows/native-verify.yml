@@ -144,6 +144,7 @@ jobs:
         run: node scripts/native-database-fixture.mjs
       - name: Measure real native pages in installed GitHub Chrome
         if: inputs.scope != 'sql-security'
+        id: page_performance
         # Native timings and already-arrived page -> UI ready timings stay separate.
         # Uses playwright-core with channel chrome; never downloads a browser.
         timeout-minutes: 15
@@ -270,7 +271,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Upload public pagination performance evidence only
-        if: always() && inputs.scope != 'sql-security'
+        # Do not create a secondary no-files failure when an earlier database
+        # compile/fixture step prevented the performance step from starting.
+        if: always() && inputs.scope != 'sql-security' && steps.page_performance.outcome != 'skipped'
         uses: actions/upload-artifact@v4
         with:
           name: native-page-performance-${{ github.run_id }}-${{ github.run_attempt }}
