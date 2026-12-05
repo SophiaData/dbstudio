@@ -82,7 +82,7 @@ fn credential_store_failure_keeps_new_connection_memory_only() {
     let summary = application.call("addConnection", vec![credential_config(&base, "memory-only"), json!({"dbPassword":"synthetic-password"})]).unwrap();
     assert_eq!(summary["credentialState"], "memory-only");
     assert_eq!(summary["persisted"], false);
-    assert_eq!(summary["secretStored"], false);
+    assert_eq!(summary["secretStored"], Value::Null);
     assert!(!base.join("connections-v2.json").exists());
     assert_eq!(secrets.keys().len(), 0);
     application.close().unwrap();
