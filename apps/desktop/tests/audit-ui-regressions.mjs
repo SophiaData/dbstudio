@@ -485,7 +485,10 @@ for (const mode of ['import', 'export']) {
   await test(`transfer_${mode}_guards_before_acquiring_task_lock`, async ({ wb, tab }) => {
     const transfer = mount(Transfer, { workbench: wb, tab, mode }).exposed
     transfer.path = 'synthetic-only.csv'
-    transfer.preview = { errorCount: 0, columns: [{ name: 'id' }] }
+    transfer.preview = {
+      errorCount: 0, errors: [], sampleRows: [], totalRows: 0, truncated: false,
+      columns: [{ index: 1, name: 'id' }]
+    }
     transfer.mapping = ['id']
     const progress = { taskId: 'synthetic-task', status: 'completed' }
     const start = mode === 'import' ? 'startImport' : 'startTransfer'
