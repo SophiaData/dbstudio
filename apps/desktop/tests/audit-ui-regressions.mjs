@@ -531,7 +531,10 @@ await test('transfer_import_failure_preserves_task_error_when_refresh_fails', as
   const view = mount(Transfer, { workbench: wb, tab, mode: 'import' })
   const transfer = view.exposed
   transfer.path = 'synthetic-only.csv'
-  transfer.preview = { errorCount: 0, columns: [{ name: 'id' }] }
+  transfer.preview = {
+    errorCount: 0, errors: [], sampleRows: [], totalRows: 0, truncated: false,
+    columns: [{ index: 1, name: 'id' }]
+  }
   transfer.mapping = ['id']
   const progress = { taskId: 'synthetic-import-task', status: 'failed' }
   methods.startImport = async () => progress
