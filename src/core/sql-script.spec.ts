@@ -123,6 +123,124 @@ describe('SQL 脚本切分', () => {
     ])
   })
 
+  test('MySQL 默认字符串中的反斜杠转义不会结束字符串', () => {
+    const mysqlRules = { ...MYSQL_SCRIPT_RULES, supportsBackslashEscapes: true }
+    const statements = splitStatements("SELECT 'it\\'s;ok'; SELECT 2;", mysqlRules)
+    expect(statements.map((item) => item.sql)).toEqual(["SELECT 'it\\'s;ok'", 'SELECT 2'])
+  })
+
+  test('MySQL 的 --2 不是行注释', () => {
+    const statements = splitStatements('SELECT 1--2; SELECT 3;', MYSQL_SCRIPT_RULES)
+    expect(statements.map((item) => item.sql)).toEqual(['SELECT 1--2', 'SELECT 3'])
+  })
+
+  test('MySQL 默认双引号字符串中的反斜杠转义不会结束字符串', () => {
+    const escapedDoubleQuote = String.fromCharCode(92) + '"'
+    const first = `SELECT "a${escapedDoubleQuote};b"`
+    const statements = splitStatements(`${first}; SELECT 2;`, {
+      ...MYSQL_SCRIPT_RULES,
+      supportsBackslashEscapes: true
+    })
+    expect(statements.map((item) => item.sql)).toEqual([first, 'SELECT 2'])
+  })
+
+  test('MySQL 无反斜杠转义模式下反斜杠不转义引号', () => {
+    const first = `SELECT 'a${String.fromCharCode(92)}'`
+    const statements = splitStatements(`${first}; SELECT 2;`, {
+      ...MYSQL_SCRIPT_RULES,
+      supportsBackslashEscapes: false
+    })
+    expect(statements.map((item) => item.sql)).toEqual([first, 'SELECT 2'])
+  })
+
+  test('MySQL 未确认 sql_mode 时拒绝有歧义的反斜杠引号边界', () => {
+    const slash = String.fromCharCode(92)
+    const first = `SELECT 'a${slash}';b'`
+    const script = `${first}; SELECT 2;`
+    expect(splitStatements(script, {
+      ...MYSQL_SCRIPT_RULES,
+      supportsBackslashEscapes: true
+    }).map((item) => item.sql)).toEqual([first, 'SELECT 2'])
+    expect(() => splitStatements(script, MYSQL_SCRIPT_RULES)).toThrow(/sql_mode 未确认/)
+  })
+
+  test('CR-only 换行也递增源行号', () => {
+    const script = 'SELECT 1;\rSELECT 2;'
+    const statements = splitStatements(script)
+    expect(statements.map((item) => item.startLine)).toEqual([1, 2])
+  })
+
+  test('MySQL 例程内的 IF() 函数不会被当成控制块', () => {
+    const statements = splitStatements([
+      'DELIMITER //',
+      'CREATE PROCEDURE p() BEGIN',
+      '  SELECT IF(1 = 1, 1, 0);',
+      'END//',
+      'DELIMITER ;',
+      'SELECT 2;'
+    ].join('\n'), MYSQL_SCRIPT_RULES)
+    expect(statements.map((item) => item.sql)).toEqual([
+      'CREATE PROCEDURE p() BEGIN\n  SELECT IF(1 = 1, 1, 0);\nEND',
+      'SELECT 2'
+    ])
+  })
+
+  test('MySQL 括号条件的裸 IF 仍作为例程控制块', () => {
+    const statements = splitStatements([
+      'CREATE PROCEDURE p()',
+      'IF (1) THEN',
+      '  SELECT 1;',
+      'END IF;',
+      'SELECT 2;'
+    ].join('\n'), MYSQL_SCRIPT_RULES)
+
+    expect(statements.map((item) => item.sql)).toEqual([
+      'CREATE PROCEDURE p()\nIF (1) THEN\n  SELECT 1;\nEND IF',
+      'SELECT 2'
+    ])
+  })
+
+  test('MySQL 字母分隔符不会截断函数调用', () => {
+    const statements = splitStatements([
+      'DELIMITER IF',
+      'SELECT IF(1 = 1, 1, 0);',
+      'IF',
+      'DELIMITER ;',
+      'SELECT 2;'
+    ].join('\n'), MYSQL_SCRIPT_RULES)
+    expect(statements.map((item) => item.sql)).toEqual(['SELECT IF(1 = 1, 1, 0);', 'SELECT 2'])
+  })
+
+  test('MySQL 字符串分隔符后跟括号查询仍独立切分', () => {
+    const statements = splitStatements([
+      'DELIMITER $$',
+      'SELECT 1$$',
+      '-- 下一条查询以括号开始',
+      '(SELECT 2)$$',
+      'DELIMITER ;',
+      'SELECT 3;'
+    ].join('\n'), MYSQL_SCRIPT_RULES)
+
+    expect(statements.map((item) => item.sql)).toEqual([
+      'SELECT 1',
+      '-- 下一条查询以括号开始\n(SELECT 2)',
+      'SELECT 3'
+    ])
+  })
+
+  test('MySQL 字母分隔符 IF 不跨行误认下一条括号查询为函数', () => {
+    const statements = splitStatements([
+      'DELIMITER IF',
+      'SELECT 1',
+      'IF',
+      '(SELECT 2)IF',
+      'DELIMITER ;',
+      'SELECT 3;'
+    ].join('\n'), MYSQL_SCRIPT_RULES)
+
+    expect(statements.map((item) => item.sql)).toEqual(['SELECT 1', '(SELECT 2)', 'SELECT 3'])
+  })
+
   test.each(['GO', '_done', 'IF'])('MySQL 识别独立及紧跟 END 的分隔符 %s', (delimiter) => {
     const query = `SELECT '${delimiter}', \`${delimiter}\` /* ${delimiter} */ # ${delimiter}`
     const routine = 'CREATE PROCEDURE p() BEGIN\n  IF 1 THEN SELECT 1; END IF;\nEND'
@@ -148,6 +266,54 @@ describe('SQL 脚本切分', () => {
       'SELECT 2;'
     ].join('\n'), MYSQL_SCRIPT_RULES)
     expect(statements.map((item) => item.sql)).toEqual(['SELECT GOTO;\nSELECT 1', 'SELECT 2'])
+  })
+
+  test.each([
+    ['GO', 'XGO'],
+    ['_done', 'foo_done'],
+    ['IF', 'fooIF']
+  ])('MySQL 字母分隔符不在普通标识符后缀内截断：%s', (delimiter, identifier) => {
+    const statements = splitStatements([
+      `DELIMITER ${delimiter}`,
+      `SELECT ${identifier}`,
+      delimiter,
+      'DELIMITER ;',
+      'SELECT 2;'
+    ].join('\n'), MYSQL_SCRIPT_RULES)
+    expect(statements.map((item) => item.sql)).toEqual([`SELECT ${identifier}`, 'SELECT 2'])
+  })
+
+  test('MySQL 嵌套 BEGIN 的内层 END 不消费普通分号', () => {
+    const statements = splitStatements([
+      'CREATE PROCEDURE p() BEGIN',
+      '  BEGIN',
+      '    SELECT 1;',
+      '  END;',
+      '  SELECT 2;',
+      'END;',
+      'SELECT 3;'
+    ].join('\n'), MYSQL_SCRIPT_RULES)
+
+    expect(statements.map((item) => item.sql)).toEqual([
+      'CREATE PROCEDURE p() BEGIN\n  BEGIN\n    SELECT 1;\n  END;\n  SELECT 2;\nEND',
+      'SELECT 3'
+    ])
+  })
+
+  test('MySQL 字母分隔符可消费带空格的例程外层 END 后缀', () => {
+    const statements = splitStatements([
+      'DELIMITER IF',
+      'CREATE PROCEDURE p() BEGIN',
+      '  IF 1 THEN SELECT 1; END IF;',
+      'END IF',
+      'DELIMITER ;',
+      'SELECT 2;'
+    ].join('\n'), MYSQL_SCRIPT_RULES)
+
+    expect(statements.map((item) => item.sql)).toEqual([
+      'CREATE PROCEDURE p() BEGIN\n  IF 1 THEN SELECT 1; END IF;\nEND',
+      'SELECT 2'
+    ])
   })
 
   test('MySQL IF、LOOP、WHILE、REPEAT 与 CASE 块不会被内部终止符误切', () => {

@@ -287,8 +287,9 @@ pub fn connect(config:&ConnectionConfig,secrets:&SecretMap)->DriverResult<Box<dy
     // Validate TLS policy and its explicit trust boundary before opening an SSH
     // tunnel or database socket. A malformed/missing CA must have no network side effect.
     let tls_connector=if mode==TlsMode::Disable{None}else{Some(tls::connector(config,mode)?)};
+    let user=n::option_checked(config,"user","postgres")?;
     let tunnel=tunnel::open(config,secrets,&host,port)?;
-    let user=n::option_checked(config,"user","postgres")?;let mut cfg=Config::new();cfg.host(&host).port(tunnel.as_ref().map(|t|t.port).unwrap_or(port)).dbname(&database).user(&user).connect_timeout(n::timeout());
+    let mut cfg=Config::new();cfg.host(&host).port(tunnel.as_ref().map(|t|t.port).unwrap_or(port)).dbname(&database).user(&user).connect_timeout(n::timeout());
     if let Some(p)=secrets.get("dbPassword").and_then(Value::as_str){cfg.password(p);}
     if tunnel.is_some(){cfg.hostaddr(std::net::Ipv4Addr::LOCALHOST.into());}
     let mut client=if mode==TlsMode::Disable{cfg.ssl_mode(postgres::config::SslMode::Disable).connect(NoTls).map_err(error)?}

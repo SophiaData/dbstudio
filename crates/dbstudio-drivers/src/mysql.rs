@@ -256,6 +256,9 @@ pub struct MysqlDriver {conn:Conn,cursors:HashMap<String,Cursor>,sequence:u64,se
 pub fn connect(config:&ConnectionConfig,secrets:&SecretMap)->DriverResult<Box<dyn Driver>>{
     let host=n::option_checked(config,"host","127.0.0.1")?;let port=n::port(config,"port",3306)?;
     let database=n::option_checked(config,"database","")?;if database.is_empty(){return Err(DriverError::invalid("缺少数据库名"));}
+    // Validate the database user before opening an SSH tunnel. Configuration
+    // errors must not cause DNS/TCP/SSH side effects on the MySQL path.
+    let user=n::option_checked(config,"user","root")?;
     let mode=tls::mode(config,false)?;
     // Validate every TLS/CA combination and the unsupported SSH hostname case before
     // opening either an SSH socket or a database connection. `mysql::SslOpts` only
@@ -269,7 +272,7 @@ pub fn connect(config:&ConnectionConfig,secrets:&SecretMap)->DriverResult<Box<dy
         if let Some(ca)=ca{opts=opts.with_root_cert_path(Some(std::path::PathBuf::from(ca)));}Some(opts)
     };
     let opts=Opts::from(OptsBuilder::default().ip_or_hostname(Some(if tunnel.is_some(){"127.0.0.1".into()}else{host})).tcp_port(tunnel.as_ref().map(|t|t.port).unwrap_or(port))
-        .user(Some(n::option_checked(config,"user","root")?)).pass(secrets.get("dbPassword").and_then(Value::as_str).map(str::to_owned))
+        .user(Some(user)).pass(secrets.get("dbPassword").and_then(Value::as_str).map(str::to_owned))
         .db_name(Some(database.clone())).ssl_opts(ssl).tcp_connect_timeout(Some(n::timeout())).read_timeout(Some(n::timeout())).write_timeout(Some(n::timeout())).prefer_socket(false));
     let mut conn=connect_options(&opts).map_err(error)?;conn.query_drop("SET NAMES utf8mb4").map_err(error)?;
     let id=conn.connection_id();let running=Arc::new(AtomicBool::new(false));let flag=running.clone();

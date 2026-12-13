@@ -1,11 +1,12 @@
 import type { CellValue, ResultColumn } from '../../../src/core/resultset'
-import { csvEscapeField, buildInsertTarget, quoteTransferIdentifier } from '../../../src/core/transfer'
+import { csvEscapeField, ROUNDTRIP_CSV_NULL_TEXT, buildInsertTarget, quoteTransferIdentifier } from '../../../src/core/transfer'
 import { inferSchemaFromObjectId } from '../../../src/core/er-relations'
 import { exactNumberLiteral, parameterLiteral } from './sql-editor-model'
 import { backend } from './backend'
 import type { ResultTab, Workbench } from './workbench'
 
 export type LoadedFormat = 'csv' | 'json' | 'sql-insert' | 'markdown'
+export const LOADED_CSV_NULL_TEXT = ROUNDTRIP_CSV_NULL_TEXT
 export function complete(cell: CellValue) {
   if ((cell.kind === 'text' || cell.kind === 'blob') && cell.truncated) throw new Error('值仍被截断，无法复制或导出完整内容')
   return cell
@@ -75,7 +76,14 @@ function insertProjection(tab: ResultTab, columns: readonly ResultColumn[]): { n
 export function renderLoaded(format: LoadedFormat, columns: readonly ResultColumn[], rows: readonly (readonly CellValue[])[], tab: ResultTab, wb: Workbench): string {
   if (columns.some((column, index) => columns.findIndex((candidate) => candidate.name === column.name) !== index) && format === 'json') throw new Error('JSON 对象无法无损表达重复列名，请选择 CSV 或 Markdown')
   const texts = rows.map((row) => row.map(textValue))
-  if (format === 'csv') return '\uFEFF' + [columns.map((column) => csvEscapeField(column.name)).join(','), ...texts.map((row) => row.map((value) => csvEscapeField(value ?? '')).join(','))].join('\r\n') + '\r\n'
+  if (format === 'csv') {
+    const rows = texts.map((row) => row.map((value) =>
+      value === null
+        ? LOADED_CSV_NULL_TEXT
+        : csvEscapeField(value, value === '' || value === LOADED_CSV_NULL_TEXT)
+    ).join(','))
+    return '\uFEFF' + [columns.map((column) => csvEscapeField(column.name)).join(','), ...rows].join('\r\n') + '\r\n'
+  }
   if (format === 'markdown') {
     const escape = (value: string) => value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>')
     return [columns.map((column) => escape(column.name)), columns.map(() => '---'), ...texts.map((row) => row.map((value) => escape(value ?? '')))].map((row) => '| ' + row.join(' | ') + ' |').join('\n') + '\n'

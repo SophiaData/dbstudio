@@ -34,6 +34,7 @@ const bundle = await build({
       export { default as Compare } from './apps/desktop/src/components/ComparePanel.vue';
       export { default as Grid } from './apps/desktop/src/components/ResultGrid.vue';
       export { default as Transfer } from './apps/desktop/src/components/TransferDialog.vue';
+      export { default as LoadedExport } from './apps/desktop/src/components/LoadedExportDialog.vue';
       export { default as Context } from './apps/desktop/src/components/ConnectionContext.vue';
        export { default as Editor } from './apps/desktop/src/components/SqlEditor.vue';
        export { decision } from './apps/desktop/src/dialogs.ts';
@@ -49,11 +50,11 @@ const bundle = await build({
     builder.onLoad({ filter: /apps[\\/]desktop[\\/]src[\\/]clipboard\.ts$/ }, () => ({ contents: "export const writeClipboardText = async () => { throw new Error('OS clipboard forbidden') }" }))
     builder.onLoad({ filter: /\.vue$/ }, async ({ path: filename }) => {
       const normalized = filename.replaceAll('\\', '/')
-      if (!/\/(ComparePanel|ResultGrid|DdlDialog|SqlEditor|MysqlAdminDialog|TransferDialog|ConnectionContext)\.vue$/.test(normalized)) return { contents: 'export default {}' }
+      if (!/\/(ComparePanel|ResultGrid|DdlDialog|SqlEditor|MysqlAdminDialog|TransferDialog|LoadedExportDialog|ConnectionContext)\.vue$/.test(normalized)) return { contents: 'export default {}' }
       const { descriptor } = parse(await readFile(filename, 'utf8'), { filename: normalized })
       const script = compileScript(descriptor, { id: normalized, genDefaultAs: '__component' })
       // Compile the actual Compare template, including its SQL emission and preview expressions.
-      const template = normalized.endsWith('/ComparePanel.vue') || normalized.endsWith('/MysqlAdminDialog.vue') || normalized.endsWith('/ConnectionContext.vue')
+      const template = normalized.endsWith('/ComparePanel.vue') || normalized.endsWith('/MysqlAdminDialog.vue') || normalized.endsWith('/ConnectionContext.vue') || normalized.endsWith('/TransferDialog.vue') || normalized.endsWith('/LoadedExportDialog.vue')
         ? compileTemplate({ source: descriptor.template.content, filename: normalized, id: normalized, compilerOptions: { bindingMetadata: script.bindings } })
         : null
       assert.deepEqual(template?.errors ?? [], [])
@@ -61,7 +62,7 @@ const bundle = await build({
     })
   } }]
 })
-const { Compare, Grid, Transfer, Context, Ddl, Editor, MysqlAdmin, decision, renderLoaded, fullCell, useWorkbench, splitSqlScript } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`)
+const { Compare, Grid, Transfer, LoadedExport, Context, Ddl, Editor, MysqlAdmin, decision, renderLoaded, fullCell, useWorkbench, splitSqlScript } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`)
 const renderer = createRenderer({
   insert() {}, remove() {}, patchProp() {},
   createElement: (tag) => ({ tag }), createText: (text) => ({ text }), createComment: (text) => ({ text }),
@@ -499,6 +500,60 @@ for (const mode of ['import', 'export']) {
     assert.equal(wb.backgroundTasks.size, 0)
   })
 }
+await test('transfer_cleanup_warning_is_visible_without_marking_completed_export_failed', async ({ wb, tab }) => {
+  const view = mount(Transfer, { workbench: wb, tab, mode: 'export' })
+  const transfer = view.exposed
+  transfer.path = 'synthetic-only.csv'
+  const progress = { taskId: 'synthetic-task', status: 'completed' }
+  methods.startTransfer = async () => progress
+  let result = {
+    taskId: 'synthetic-task', status: 'completed', rowsRead: 1, bytesWritten: 12,
+    destinationPath: 'synthetic-only.csv', committedPath: 'synthetic-only.csv',
+    cleanupWarning: '导出已发布，但临时文件未能安全清理'
+  }
+  methods.waitTransfer = async () => result
+  await transfer.start()
+  let text = renderedText(view.render())
+  assert.match(text, /清理警告：导出已发布，但临时文件未能安全清理/)
+  assert.equal(transfer.error, '')
+  assert.equal(transfer.progress.status, 'completed')
+  assert.equal(wb.statusError.value, false)
+  assert.match(wb.status.value, /导出任务已完成（有清理警告）/)
+
+  result = { ...result, cleanupWarning: undefined }
+  await transfer.start()
+  text = renderedText(view.render())
+  assert.equal(text.includes('清理警告：'), false, '下一次无告警的终态不能保留旧告警')
+  assert.equal(transfer.error, '')
+  assert.equal(wb.status.value, '导出任务已完成')
+})
+await test('transfer_import_failure_preserves_task_error_when_refresh_fails', async ({ wb, tab }) => {
+  const view = mount(Transfer, { workbench: wb, tab, mode: 'import' })
+  const transfer = view.exposed
+  transfer.path = 'synthetic-only.csv'
+  transfer.preview = { errorCount: 0, columns: [{ name: 'id' }] }
+  transfer.mapping = ['id']
+  const progress = { taskId: 'synthetic-import-task', status: 'failed' }
+  methods.startImport = async () => progress
+  methods.waitImport = async () => ({
+    ...progress, rowsImported: 0, committed: false,
+    message: '导入批次写入失败：约束冲突'
+  })
+  methods.runQuery = async () => { throw new Error('synthetic-refresh-failed') }
+
+  await transfer.start()
+
+  assert.equal(transfer.error, '导入批次写入失败：约束冲突；导入后刷新失败：synthetic-refresh-failed')
+  assert.equal(transfer.progress.status, 'failed')
+  assert.equal(transfer.running, false)
+  assert.equal(transfer.busy, false)
+  assert.equal(wb.locks.has('A'), false)
+  assert.equal(wb.backgroundTasks.size, 0)
+  assert.equal(wb.statusError.value, true)
+  assert.match(wb.status.value, /导入任务失败/)
+  assert.match(wb.status.value, /刷新失败：synthetic-refresh-failed/)
+  assert.match(renderedText(view.render()), /导入批次写入失败：约束冲突/)
+})
 await test('transfer_does_not_steal_a_lock_acquired_after_guard', async ({ wb, tab }) => {
   const guard = wb.guardConnection
   wb.guardConnection = async (...args) => { await guard(...args); wb.locks.add('A'); return true }

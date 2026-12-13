@@ -27,6 +27,8 @@ export interface SqlScriptRules {
   readonly supportsBacktickIdentifiers?: boolean
   /** PostgreSQL: E 前缀字符串内的反斜杠转义单引号，转义后的引号不结束字符串。 */
   readonly supportsEscapeStrings?: boolean
+  /** MySQL：当前会话启用反斜杠转义为 true，NO_BACKSLASH_ESCAPES 为 false；未探测时保持 undefined。 */
+  readonly supportsBackslashEscapes?: boolean
   /** PostgreSQL: 块注释可嵌套, 结束标记只关闭最内层. */
   readonly supportsNestedBlockComments?: boolean
   /** MySQL: DELIMITER directives select a multi-character routine terminator. */
@@ -116,13 +118,152 @@ export function splitStatements(
 
   const atMysqlTerminator = (offset: number): boolean =>
     rules.supportsDelimiterDirectives === true && sql.startsWith(activeTerminator, offset)
+  const mysqlBackslashModeUnknown = rules.supportsDelimiterDirectives === true && rules.supportsBackslashEscapes === undefined
+  const assertMysqlQuoteModeKnown = (quoteOffset: number, stringStart: number): void => {
+    if (!mysqlBackslashModeUnknown) return
+    let slashStart = quoteOffset
+    while (slashStart > stringStart && sql[slashStart - 1] === '\\') slashStart -= 1
+    if ((quoteOffset - slashStart) % 2 === 1) {
+      throw new SqlScriptParseError(
+        'MySQL 会话 sql_mode 未确认，字符串中的反斜杠会改变引号边界；请先核实当前会话模式',
+        slashStart,
+        lineAt(sql, slashStart)
+      )
+    }
+  }
 
-  const atMysqlWordTerminator = (offset: number): boolean => {
+  const atMysqlLineComment = (offset: number, prefix: string): boolean => {
+    if (!sql.startsWith(prefix, offset)) return false
+    // MySQL only recognizes `--` as a comment when the following character is
+    // whitespace/control (or end of input); `--2` is arithmetic, not a comment.
+    if (rules.supportsDelimiterDirectives === true && prefix === '--') {
+      const following = sql[offset + prefix.length]
+      return following === undefined || /\s/.test(following) || following.charCodeAt(0) <= 0x1f || following.charCodeAt(0) === 0x7f
+    }
+    return true
+  }
+
+  const nextCodeOffset = (offset: number): number => {
+    let cursor = offset
+    while (cursor < sql.length) {
+      if (/\s/.test(sql[cursor] as string)) {
+        cursor += 1
+        continue
+      }
+      const linePrefix = linePrefixes.find((prefix) => atMysqlLineComment(cursor, prefix))
+      if (linePrefix !== undefined) {
+        cursor += linePrefix.length
+        while (cursor < sql.length && sql[cursor] !== '\n' && sql[cursor] !== '\r') cursor += 1
+        continue
+      }
+      if (sql.startsWith(rules.blockComment.start, cursor)) {
+        const end = sql.indexOf(rules.blockComment.end, cursor + rules.blockComment.start.length)
+        if (end < 0) return sql.length
+        cursor = end + rules.blockComment.end.length
+        continue
+      }
+      break
+    }
+    return cursor
+  }
+
+  const nextCodeOffsetOnSameLine = (offset: number): number => {
+    let cursor = offset
+    while (cursor < sql.length) {
+      const ch = sql[cursor] as string
+      if (ch === '\n' || ch === '\r') return cursor
+      if (/[^\S\r\n]/.test(ch)) {
+        cursor += 1
+        continue
+      }
+      if (linePrefixes.some((prefix) => atMysqlLineComment(cursor, prefix))) return cursor
+      if (sql.startsWith(rules.blockComment.start, cursor)) {
+        const end = sql.indexOf(rules.blockComment.end, cursor + rules.blockComment.start.length)
+        if (end < 0) return sql.length
+        const comment = sql.slice(cursor, end + rules.blockComment.end.length)
+        if (/[\r\n]/.test(comment)) return cursor
+        cursor = end + rules.blockComment.end.length
+        continue
+      }
+      break
+    }
+    return cursor
+  }
+
+  const matchingMysqlParenEnd = (openOffset: number): number | null => {
+    if (sql[openOffset] !== '(') return null
+    let depth = 0
+    let cursor = openOffset
+
+    while (cursor < sql.length) {
+      const code = nextCodeOffset(cursor)
+      if (code !== cursor) {
+        cursor = code
+        continue
+      }
+
+      const ch = sql[cursor] as string
+      if (ch === "'" || ch === '"' || (ch === '`' && rules.supportsBacktickIdentifiers === true)) {
+        const quote = ch
+        const quoteStart = cursor
+        cursor += 1
+        while (cursor < sql.length) {
+          const current = sql[cursor] as string
+          if (rules.supportsBackslashEscapes === true && quote !== '`' && current === '\\') {
+            cursor += 2
+          } else if (current === quote) {
+            if (quote !== '`') assertMysqlQuoteModeKnown(cursor, quoteStart + 1)
+            if (sql[cursor + 1] === quote) cursor += 2
+            else {
+              cursor += 1
+              break
+            }
+          } else {
+            cursor += 1
+          }
+        }
+        continue
+      }
+
+      if (ch === '(') depth += 1
+      else if (ch === ')') {
+        depth -= 1
+        if (depth === 0) return cursor + 1
+      }
+      cursor += 1
+    }
+
+    return null
+  }
+
+  const mysqlIfIsFunction = (openOffset: number): boolean => {
+    const closeOffset = matchingMysqlParenEnd(openOffset)
+    if (closeOffset === null) return false
+    return !/^then\b/i.test(sql.slice(nextCodeOffset(closeOffset)))
+  }
+
+  const atMysqlWordTerminator = (offset: number, protectFunction = false): boolean => {
     if (!atMysqlTerminator(offset)) return false
     const first = activeTerminator[0] as string | undefined
-    // A word-like delimiter may end a word (ENDGO), but must not match the
-    // prefix of a longer identifier (GOTO with DELIMITER GO).
+    // A word-like delimiter may end a routine's outer END token (ENDGO), but
+    // must not match inside an ordinary identifier (XGO, foo_done, fooIF).
+    // Numeric literals keep the existing `1GO` client-script convention; only
+    // a preceding token that starts as an identifier blocks the delimiter.
+    if (first !== undefined && isWordStart(first)) {
+      const before = offset > 0 ? sql[offset - 1] : undefined
+      let tokenStart = offset
+      while (tokenStart > 0 && isWordPart(sql[tokenStart - 1] as string)) tokenStart -= 1
+      const precedingTokenStartsIdentifier = tokenStart < offset && isWordStart(sql[tokenStart] as string)
+      const endPrefix = createBlock && blockStack.length > 0 &&
+        sql.slice(Math.max(0, offset - 3), offset).toLowerCase() === 'end' &&
+        (offset < 4 || !isWordPart(sql[offset - 4] as string))
+      if (before !== undefined && precedingTokenStartsIdentifier && !endPrefix) return false
+    }
+    // Function protection only looks through same-line trivia, so a delimiter
+    // cannot mistake a parenthesis starting the next line's statement for a call.
     const following = sql[offset + activeTerminator.length]
+    if (protectFunction && first !== undefined && isWordStart(first) &&
+        sql[nextCodeOffsetOnSameLine(offset + activeTerminator.length)] === '(') return false
     return first === undefined || !isWordPart(first) || following === undefined || !isWordPart(following)
   }
 
@@ -183,9 +324,10 @@ export function splitStatements(
 
     if (state === 'string' || state === 'quotedIdentifier') {
       segmentHasCode = true
-      if (escapeString && ch === '\\') {
+      if ((escapeString || (rules.supportsBackslashEscapes === true && (state === 'string' || (state === 'quotedIdentifier' && quote === '"')))) && ch === '\\') {
         i += 2
       } else if (ch === quote) {
+        if (quote !== '`') assertMysqlQuoteModeKnown(i, unclosedStart + 1)
         // Backticks and double quotes escape by doubling; brackets do not.
         if (!bracketIdentifier && next === quote) {
           i += 2
@@ -233,7 +375,7 @@ export function splitStatements(
       }
     }
 
-    const linePrefix = linePrefixes.find((prefix) => sql.startsWith(prefix, i))
+    const linePrefix = linePrefixes.find((prefix) => atMysqlLineComment(i, prefix))
     if (linePrefix !== undefined) {
       unclosedStart = i
       state = 'lineComment'
@@ -308,10 +450,10 @@ export function splitStatements(
       }
     }
 
-    if (isWordStart(ch) && !(blockStack.length === 0 && atMysqlWordTerminator(i))) {
+    if (isWordStart(ch) && !(blockStack.length === 0 && atMysqlWordTerminator(i, true))) {
       const wordStart = i
       i += 1
-      while (i < sql.length && isWordPart(sql[i] as string) && !atMysqlWordTerminator(i)) i += 1
+      while (i < sql.length && isWordPart(sql[i] as string) && !atMysqlWordTerminator(i, true)) i += 1
       const word = sql.slice(wordStart, i).toLowerCase()
       segmentHasCode = true
 
@@ -322,13 +464,40 @@ export function splitStatements(
         // routine body early and split on the next inner terminator.
         else if (createBlock && word === 'case') blockStack.push('case')
         else if (createBlock && word === 'begin') blockStack.push('begin')
-        else if (createBlock && ['if', 'loop', 'while', 'repeat'].includes(word)) blockStack.push(word)
+        else if (createBlock && ['if', 'loop', 'while', 'repeat'].includes(word)) {
+          const nextCode = nextCodeOffset(i)
+          if (word !== 'if' || sql[nextCode] !== '(' || !mysqlIfIsFunction(nextCode)) blockStack.push(word)
+        }
         else if (createBlock && word === 'end') {
           const suffix = sql.slice(i).match(/^(\s*)(if|loop|while|repeat|case)\b/i)
           const suffixWord = suffix?.[2]?.toLowerCase()
           const top = blockStack.at(-1)
+          const attachedWordDelimiter = activeTerminator.length > 0 &&
+            isWordStart(activeTerminator[0] as string)
+          // Consume a word-like delimiter attached directly to the routine's
+          // outer END while the END exception is still visible. Doing this here
+          // avoids losing ENDGO/END_done/ENDIF after popping the outer block.
+          // A non-word delimiter such as `;`, `//` or `$$` must stay on the
+          // normal block path; otherwise an inner BEGIN would terminate the
+          // whole routine at its own END.
+          if (blockStack.length === 1 && top === 'begin' && attachedWordDelimiter && atMysqlWordTerminator(i)) {
+            blockStack.pop()
+            pushSegment(i)
+            resetSegment(i + activeTerminator.length)
+            i += activeTerminator.length
+            continue
+          }
           // An unmatched suffix can itself be the delimiter following the outer END.
           const suffixStartsTerminator = suffix !== null && atMysqlWordTerminator(i + suffix[1]!.length)
+          if (blockStack.length === 1 && top === 'begin' && attachedWordDelimiter &&
+              suffix !== null && suffixStartsTerminator) {
+            const delimiterStart = i + suffix[1]!.length
+            blockStack.pop()
+            pushSegment(delimiterStart)
+            resetSegment(delimiterStart + activeTerminator.length)
+            i = delimiterStart + activeTerminator.length
+            continue
+          }
           if (suffixWord !== undefined && (top === suffixWord || !suffixStartsTerminator)) {
             if (top === suffixWord) blockStack.pop()
             // Consume END IF / END LOOP / END WHILE / END REPEAT / END CASE as one
@@ -380,7 +549,12 @@ export function splitStatements(
 function lineAt(sql: string, offset: number): number {
   let line = 1
   for (let i = 0; i < offset && i < sql.length; i += 1) {
-    if (sql[i] === '\n') line += 1
+    if (sql[i] === '\r') {
+      if (sql[i + 1] === '\n') i += 1
+      line += 1
+    } else if (sql[i] === '\n') {
+      line += 1
+    }
   }
   return line
 }

@@ -146,9 +146,17 @@ fn pump<L: TunnelEnd, C: TunnelEnd>(local: &mut L, channel: &mut C, done: &Atomi
 
 pub fn open(config:&ConnectionConfig,secrets:&SecretMap,target:&str,target_port:u16)->DriverResult<Option<SshTunnel>>{
     let Some(host)=configured_host(config)? else{return Ok(None);};
+    let ssh_port=port(config,"sshPort",22)?;
     let pinned=configured_string(config,"sshHostKeySha256","SSH主机指纹")?.unwrap_or_default();
     if pinned.is_empty(){return Err(DriverError::new("ssh_host_key_required","SSH连接需要显式SHA256主机指纹"));}
-    let address=(host.as_str(),port(config,"sshPort",22)?).to_socket_addrs().map_err(|_|failed())?.next().ok_or_else(failed)?;
+    let user=configured_string(config,"sshUser","SSH用户名")?.unwrap_or_default();
+    if user.is_empty(){return Err(DriverError::invalid("缺少SSH用户名"));}
+    let key_file=configured_string(config,"sshPrivateKey","SSH私钥路径")?.unwrap_or_default();
+    let passphrase=secrets.get("sshPassphrase").and_then(serde_json::Value::as_str).map(str::to_owned);
+    let password=secrets.get("sshPassword").and_then(serde_json::Value::as_str).map(str::to_owned);
+    if key_file.is_empty()&&password.is_none(){return Err(DriverError::invalid("缺少SSH凭据"));}
+    if !key_file.is_empty()&&!std::path::Path::new(&key_file).is_file(){return Err(DriverError::invalid("SSH私钥路径无效"));}
+    let address=(host.as_str(),ssh_port).to_socket_addrs().map_err(|_|failed())?.next().ok_or_else(failed)?;
     let tcp=TcpStream::connect_timeout(&address,timeout()).map_err(|_|failed())?;
     tcp.set_read_timeout(Some(timeout())).map_err(|_|failed())?;tcp.set_write_timeout(Some(timeout())).map_err(|_|failed())?;
     let nonblocking_socket=tcp.try_clone().map_err(|_|failed())?;
@@ -156,10 +164,8 @@ pub fn open(config:&ConnectionConfig,secrets:&SecretMap,target:&str,target_port:
     let (key,_)=session.host_key().ok_or_else(failed)?;
     let fingerprint=format!("SHA256:{}",STANDARD.encode(Sha256::digest(key)).trim_end_matches('='));
     if fingerprint!=pinned {return Err(DriverError::new("ssh_host_key_mismatch","SSH主机指纹不匹配"));}
-    let user=configured_string(config,"sshUser","SSH用户名")?.unwrap_or_default();if user.is_empty(){return Err(DriverError::invalid("缺少SSH用户名"));}
-    let key_file=configured_string(config,"sshPrivateKey","SSH私钥路径")?.unwrap_or_default();
-    if !key_file.is_empty(){let pass=secrets.get("sshPassphrase").and_then(serde_json::Value::as_str);session.userauth_pubkey_file(&user,None,std::path::Path::new(&key_file),pass).map_err(|_|failed())?;}
-    else {let password=secrets.get("sshPassword").and_then(serde_json::Value::as_str).ok_or_else(||DriverError::invalid("缺少SSH凭据"))?;session.userauth_password(&user,password).map_err(|_|failed())?;}
+    if !key_file.is_empty(){session.userauth_pubkey_file(&user,None,std::path::Path::new(&key_file),passphrase.as_deref()).map_err(|_|failed())?;}
+    else {let password=password.as_deref().ok_or_else(||DriverError::invalid("缺少SSH凭据"))?;session.userauth_password(&user,password).map_err(|_|failed())?;}
     if !session.authenticated(){return Err(failed());}
     nonblocking_socket.set_nonblocking(true).map_err(|_|failed())?;session.set_blocking(false);
     // libssh2 channel-open retries must retain their arguments until EAGAIN resolves.
