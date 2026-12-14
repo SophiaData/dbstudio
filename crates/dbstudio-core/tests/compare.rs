@@ -175,6 +175,19 @@ fn paginated_native_compare_does_not_stop_at_the_first_page_or_compare_row_posit
 }
 
 #[test]
+fn unstable_live_requery_is_rejected_before_generating_a_sync_plan() {
+    let f = Fixture::new();
+    for id in [&f.source, &f.target] {
+        f.execute(id, "CREATE TABLE unstable(id INTEGER PRIMARY KEY, body TEXT)");
+        let values = (1..=5001).map(|row| format!("({row},'same')")).collect::<Vec<_>>().join(",");
+        f.execute(id, &format!("INSERT INTO unstable VALUES {values}"));
+        f.commit(id);
+    }
+    let error = f.compare("unstable", "unstable", json!({"maxRows":5001})).unwrap_err();
+    assert_eq!(error.code, "resource-limit");
+}
+
+#[test]
 fn missing_duplicate_and_binary_keys_fail_without_generating_a_sync_plan() {
     let f = Fixture::new();
     for id in [&f.source, &f.target] { f.execute(id, "CREATE TABLE no_key(code TEXT, body TEXT, bin BLOB)"); }

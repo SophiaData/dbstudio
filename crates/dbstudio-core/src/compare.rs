@@ -288,6 +288,13 @@ fn read_rows(table: &Table, columns: &[String], keys: &[String], max_rows: usize
         keys.iter().map(|c| quote(c, dialect)).collect::<Vec<_>>().join(", "), max_rows + 1);
     let first = call(&table.session, "runQuery", vec![json!(sql), json!({"limit": PAGE_ROWS, "keepCursor": true})])?;
     let cursor = Cursor { session: &table.session, id: first["cursorId"].as_str().map(str::to_owned) };
+    // A live-requery cursor can return a different row set on every page. Data
+    // comparison generates a write plan, so accepting it could produce a plan
+    // from duplicated, missing, or otherwise mismatched rows. All supported
+    // drivers expose `stable=false` when the bounded snapshot was not retained.
+    if first["stable"] != true {
+        return Err(AppError::new("resource-limit", "比较需要稳定结果快照；结果超过快照保留上限，请缩小范围后重试"));
+    }
     let mut page = first;
     let mut offset = 0usize;
     let mut indexed = Rows::new();
