@@ -52,7 +52,8 @@ fn truncated_grid_values_cannot_be_written_back(){
 }
 #[test]
 fn mysql_dialect_rules_declare_default_backslash_mode(){
-    let mysql=dbstudio_drivers::dialects().as_array().unwrap().iter().find(|item|item["id"]=="mysql").unwrap();
+    let dialects=dbstudio_drivers::dialects();
+    let mysql=dialects.as_array().unwrap().iter().find(|item|item["id"]=="mysql").unwrap();
     assert_eq!(mysql["scriptRules"]["supportsBackslashEscapes"],json!(true));
 }
 #[test]
