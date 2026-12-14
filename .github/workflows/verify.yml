@@ -17,7 +17,8 @@ permissions:
 
 concurrency:
   group: verify-${{ github.ref }}
-  cancel-in-progress: false
+  # A newer PR commit supersedes an older verification run; keep main pushes intact.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   ELECTRON_SKIP_BINARY_DOWNLOAD: '1'

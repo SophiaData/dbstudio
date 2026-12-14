@@ -22,12 +22,13 @@ permissions:
 
 concurrency:
   group: native-verify-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Reusable PR runs are superseded by newer commits; preserve main/manual runs.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   NATIVE_SCOPE: ${{ inputs.scope || 'all' }}
   CARGO_TERM_COLOR: always
-  CARGO_BUILD_JOBS: '1'
+  CARGO_BUILD_JOBS: '2'
   RUST_TEST_THREADS: '1'
   # Native checks do not use the legacy Electron runtime.
   ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
@@ -63,6 +64,11 @@ jobs:
           node-version: 24
           cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
+      - name: Reuse compiled Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-macos
+          workspaces: '. -> target'
       - name: Install native build dependencies
         run: brew install pkg-config openssl@3 libssh2
       - name: Install locked frontend dependencies
@@ -106,13 +112,16 @@ jobs:
 
   native-databases:
     name: Dedicated real database and TLS fixtures
-    needs: [validate-scope, desktop-macos]
-    if: ${{ !cancelled() && needs.validate-scope.result == 'success' && (inputs.scope != 'all' || needs.desktop-macos.result == 'success') }}
+    # This job checks out and builds its own driver tests; it does not consume
+    # the macOS desktop artifact. Keep it parallel with desktop-macos so a slow
+    # platform build cannot delay independent database evidence.
+    needs: [validate-scope]
+    if: ${{ !cancelled() && needs.validate-scope.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       # Leave capacity for database containers while compiling native clients.
-      CARGO_BUILD_JOBS: '1'
+      CARGO_BUILD_JOBS: '2'
       DBSTUDIO_PAGE_PERF_DIR: ${{ github.workspace }}/out/page-performance
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
     steps:
@@ -125,6 +134,11 @@ jobs:
           node-version: 24
           cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
+      - name: Reuse compiled Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-database
+          workspaces: '. -> target'
       - name: Install native driver and fixture dependencies
         run: |
           sudo apt-get update
