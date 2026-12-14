@@ -755,7 +755,7 @@ mod tests{
             "tenant":{"kind":"number","value":7},"code":{"kind":"text","text":"A-1"}
         })).unwrap();
         assert_eq!(predicate,"`tenant`=? AND `code`=?");
-        assert_eq!(values,json!([7,"A-1"]));
+        assert_eq!(values,vec![json!(7),json!("A-1")]);
         let legacy=json!({"primaryKey":["id"]});
         assert!(MysqlDriver::key_predicate(&legacy,&json!({"id":{"kind":"number","value":1}})).is_ok());
         assert_eq!(MysqlDriver::key_predicate(&description,&json!({"tenant":{"kind":"null"},"code":{"kind":"text","text":"A-1"}})).unwrap_err().code,"invalid-argument");
