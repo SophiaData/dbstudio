@@ -562,7 +562,7 @@ export function useWorkbench() {
     const connection = connections.value.find((c) => c.id === tab.connectionId)
     const description = tab.description
     const writeMetadataIncomplete = description?.writeMetadataStatus === 'incomplete' ||
-      (description?.writeMetadataStatus === undefined && description.metadataStatus === 'incomplete')
+      (description?.writeMetadataStatus === undefined && description?.metadataStatus === 'incomplete')
     return !tab.invalidated && Boolean(tab.table?.kind === 'table' && description?.hasUniqueKey && rowIdentifierNames(description).length && !writeMetadataIncomplete && connection?.connected && connection.capabilities?.supportsInlineEdit)
   }
   function canEdit(tab: ResultTab) {
