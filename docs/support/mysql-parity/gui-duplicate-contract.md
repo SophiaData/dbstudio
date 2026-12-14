@@ -4,7 +4,7 @@
 
 ## 正常GUI流程与独立证明
 
-内部phase `grid-duplicate`，CLI `--run-grid-duplicate`，仅原4env；本候选用新run先initial。19直接来源、六项initial产物来源、初始报告/材料字节、公开pin及完整owned/image/live gate沿现规，不改密码initial-only gate或trace闭集。新表`<database>.gui_uq_<run32>`，id INT PRIMARY KEY、u INT NOT NULL UNIQUE、v INT NOT NULL DEFAULT0，InnoDB，4行(1,1,0)..(4,4,0)。表与文件保留，不DELETE/DROP/TRUNCATE，不动805/precision/composite/import素材；手工SQL不算设计器通过。
+内部phase `grid-duplicate`，CLI `--run-grid-duplicate`，仅原4env；本候选用新run先initial。19直接来源、六项initial产物来源、初始报告/材料字节、公开pin及完整owned/image/live gate沿现规，不改密码initial-only gate或trace闭集。新表`<database>.gui_uq_<run32>`，id INT PRIMARY KEY、u INT NOT NULL UNIQUE、v INT NOT NULL DEFAULT0，InnoDB，4行(1,1,0)..(4,4,0)。表与文件保留，不DELETE/DROP/TRUNCATE，不动805/precision/composite/import素材；手工SQL不算设计器通过。另有专用无主键 UNIQUE fixture 覆盖唯一行标识定位，手工 SQL 仅用于 native fixture 准备，不替代 UI 验收。
 
 1. 正常连接、SQL CREATE/INSERT两条，正常提交按钮提交4行。正常树双击新表、点id排序ASC，读取4行三列，baseline全u=id/v0、无dirty/TX。baseline checkpoint，parent fresh只读autocommit四行同baseline再ack。
 2. 正常双击id3.v输入7，保存草稿并应用，dirty0、未提交1行；记录实际marker四行hash。正常双击id1.u输入2、保存草稿并点击应用，必须实际唯一键冲突1062/23000，不能SIGNAL/mock/controller。

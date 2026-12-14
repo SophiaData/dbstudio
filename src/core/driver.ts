@@ -376,7 +376,7 @@ export interface DriverAdapter {
    * 实现要求（都来自剖析结论）：
    *   - 必须用**参数化**语句，不许字符串拼接值（注入面）
    *   - 表名/列名必须走方言的 `quoteIdentifier`
-   *   - 缺唯一键时**直接拒绝**（对应 DBeaver 的 "No unique key defined"）
+   *   - 缺可靠唯一行标识时**直接拒绝**（对应 DBeaver 的 "No unique key defined"）
    *   - 进入事务后保持打开，直到显式 `commitTransaction` / `rollbackTransaction`
    *   - 任何一行失败时，整批应可回滚（不能留下改了一半的状态）
    */
@@ -426,7 +426,7 @@ export interface DriverAdapter {
   importBatch(tableId: string, batch: ImportBatch): Promise<ImportBatchResult>
 
   /**
-   * 按主键批量删除行。**不自动提交**。
+   * 按可靠唯一行标识批量删除行。**不自动提交**。
    *
    * `keys` 是「一组 WHERE 条件的集合」，每个元素定位一行（与 RowUpdate.keyValues
    * 同构）。空数组**必须被拒绝**——空 WHERE 的 DELETE 会删掉整张表，

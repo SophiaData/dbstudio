@@ -184,8 +184,9 @@ export interface DbStudioApi {
   /**
    * 应用一批行更新。**不会自动提交**，必须显式 `commitTransaction`。
    *
-   * `tableNodeId` 是表节点 id（携带连接归属），`updates` 里用**主键值**定位行。
-   * 无唯一键的表会被拒绝——这条规则在 adapter 侧强制，不依赖 UI 自觉。
+   * `tableNodeId` 是表节点 id（携带连接归属），`updates` 里用**可靠唯一行标识值**定位行。
+   * 主键优先；没有主键时，驱动可以使用满足安全条件的非空 UNIQUE 键。
+   * 无可靠唯一键的表会被拒绝——这条规则在 adapter 侧强制，不依赖 UI 自觉。
    */
   applyEdits(tableNodeId: string, updates: readonly RowUpdate[]): Promise<EditApplyResult>
 
@@ -216,7 +217,7 @@ export interface DbStudioApi {
    * 插入一行（**不自动提交**，需显式 commit）。
    *
    * `tableNodeId` 是表节点 id；`values` 是「列名 → 值」。
-   * 返回 `keyValues`（新行的主键值），让 UI 能立刻定位这一行。
+   * 返回 `keyValues`（新行的主键值；驱动未能回填时可以为空），让 UI 能立刻定位这一行。
    */
   insertRow(
     tableNodeId: string,
@@ -224,7 +225,7 @@ export interface DbStudioApi {
   ): Promise<{ affected: number; keyValues: Record<string, CellValue> }>
 
   /**
-   * 按主键批量删除行（**不自动提交**）。
+   * 按可靠唯一行标识批量删除行（**不自动提交**）。
    *
    * `keys` 每个元素定位一行。空数组会被拒绝——空 WHERE 的 DELETE 会清空整表。
    */

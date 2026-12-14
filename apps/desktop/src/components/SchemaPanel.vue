@@ -28,9 +28,10 @@ onMounted(load)
     <div class="tool-body">
       <p v-if="busy" class="muted">正在按需读取结构…</p><p v-if="error" class="inline-error" role="alert">{{ error }}</p>
       <template v-if="description">
-        <p class="muted">{{ description.columns.length }} 列 · {{ description.hasUniqueKey ? '具备唯一行标识' : '没有可靠唯一键，数据只读' }}</p>
+        <p class="muted">{{ description.columns.length }} 列 · {{ description.hasUniqueKey ? '具备唯一行标识' : '没有可靠唯一键，数据只读' }}<span v-if="description.rowIdentifierColumns?.length"> · 行标识：{{ description.rowIdentifierColumns.join(', ') }}</span></p>
         <div v-if="description.metadataStatus === 'incomplete'" class="warning" role="alert">
-          <strong>结构元数据不完整，已禁止编辑。</strong>
+          <strong>部分结构元数据未读取，未知内容不会当作“没有”。</strong>
+          <span v-if="description.writeMetadataStatus === 'incomplete'">写入所需元数据不完整，已禁止编辑。</span>
           <span v-if="description.metadataErrors?.missingSections?.length">缺少：{{ description.metadataErrors.missingSections.join('、') }}。</span>
           <span v-if="description.metadataErrors?.failures?.length">
             读取失败：{{ description.metadataErrors.failures.map((failure) => `${failure.section}（${failure.code}）：${failure.message}`).join('；') }}。

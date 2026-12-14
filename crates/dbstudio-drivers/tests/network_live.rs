@@ -20,6 +20,11 @@ fn run(dialect:&str){
     let(config,secrets)=fixture(dialect);let mut driver=dbstudio_drivers::connect(&config,&secrets).unwrap_or_else(|e|panic!("native connect: {}",e.message));
     let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();let name=format!("native_{nonce:x}");let schema=if dialect=="postgresql"{"public"}else{"fixture"};let raw=format!("table:{schema}.{name}");
     let qualified=dbstudio_drivers::network::qualified(&raw,dialect=="mysql").unwrap();let view_name=format!("{name}_view");let view_raw=format!("view:{schema}.{view_name}");let myisam_raw=format!("table:{schema}.{name}_myisam");
+    let unique_raw=format!("table:{schema}.{name}_unique");let unique_qualified=dbstudio_drivers::network::qualified(&unique_raw,true).unwrap();
+    let composite_raw=format!("table:{schema}.{name}_composite");let composite_qualified=dbstudio_drivers::network::qualified(&composite_raw,true).unwrap();
+    let nullable_raw=format!("table:{schema}.{name}_nullable_unique");let nullable_qualified=dbstudio_drivers::network::qualified(&nullable_raw,true).unwrap();
+    let prefix_raw=format!("table:{schema}.{name}_prefix_unique");let prefix_qualified=dbstudio_drivers::network::qualified(&prefix_raw,true).unwrap();
+    let no_key_raw=format!("table:{schema}.{name}_no_key");let no_key_qualified=dbstudio_drivers::network::qualified(&no_key_raw,true).unwrap();
     let result=catch_unwind(AssertUnwindSafe(||{
         let capabilities=driver.capabilities();assert_eq!(capabilities["supportsCancel"],true);
         let schemas=call(&mut *driver,"listChildren",vec![json!("folder:schemas")]);assert!(schemas.as_array().unwrap().iter().any(|s|s["name"]==schema));
@@ -79,6 +84,56 @@ fn run(dialect:&str){
             let duplicate_rows=call(&mut *driver,"runQuery",vec![json!(format!("SELECT id FROM {qualified} WHERE body='duplicate returning'")),json!({"keepCursor":false})]);assert_eq!(duplicate_rows["returned"],0);
             call(&mut *driver,"deleteRows",vec![json!(raw),json!([key(70)])]);call(&mut *driver,"commitTransaction",vec![]);assert_eq!(call(&mut *driver,"countRows",vec![json!(raw)]),2);
         }else{
+            for sql in [
+                format!("CREATE TABLE {unique_qualified} (email VARCHAR(255) NOT NULL,body TEXT NOT NULL,UNIQUE KEY uq_email (email)) ENGINE=InnoDB"),
+                format!("CREATE TABLE {composite_qualified} (tenant_id INT NOT NULL,code VARCHAR(32) NOT NULL,body TEXT NOT NULL,UNIQUE KEY uq_tenant_code (tenant_id,code)) ENGINE=InnoDB"),
+                format!("CREATE TABLE {nullable_qualified} (optional_code VARCHAR(32) NULL,body TEXT,UNIQUE KEY uq_optional_code (optional_code)) ENGINE=InnoDB"),
+                format!("CREATE TABLE {prefix_qualified} (prefix_code VARCHAR(64) NOT NULL,body TEXT,UNIQUE KEY uq_prefix_code (prefix_code(8))) ENGINE=InnoDB"),
+                format!("CREATE TABLE {no_key_qualified} (code VARCHAR(32),body TEXT) ENGINE=InnoDB"),
+            ] { call(&mut *driver,"executeStatement",vec![json!(sql),json!({})]); }
+            let unique_insert=call(&mut *driver,"insertRow",vec![json!(unique_raw),json!({"email":{"kind":"text","text":"first@example.test"},"body":{"kind":"text","text":"before"}})]);
+            assert_eq!(unique_insert["keyValues"],json!({"email":{"kind":"text","text":"first@example.test"}}));
+            call(&mut *driver,"executeStatement",vec![json!(format!("INSERT INTO {unique_qualified} VALUES ('second@example.test','keep')")),json!({})]);
+            let composite_insert=call(&mut *driver,"insertRow",vec![json!(composite_raw),json!({"tenant_id":{"kind":"number","value":7},"code":{"kind":"text","text":"A-1"},"body":{"kind":"text","text":"before"}})]);
+            assert_eq!(composite_insert["keyValues"],json!({"tenant_id":{"kind":"number","value":7},"code":{"kind":"text","text":"A-1"}}));
+            call(&mut *driver,"executeStatement",vec![json!(format!("INSERT INTO {composite_qualified} VALUES (8,'B-2','keep')")),json!({})]);
+            call(&mut *driver,"commitTransaction",vec![]);
+
+            let unique_metadata=call(&mut *driver,"describeTable",vec![json!(unique_raw)]);
+            assert_eq!(unique_metadata["primaryKey"],json!([]));
+            assert_eq!(unique_metadata["rowIdentifierColumns"],json!(["email"]));
+            assert_eq!(unique_metadata["hasUniqueKey"],true);
+            let unique_key=json!({"email":{"kind":"text","text":"first@example.test"}});
+            let updated=call(&mut *driver,"applyEdits",vec![json!(unique_raw),json!([{"keyValues":unique_key,"changes":{"body":{"kind":"text","text":"changed"}}}])]);
+            assert_eq!(updated["affected"],1);assert_eq!(updated["ok"],true);
+            call(&mut *driver,"rollbackTransaction",vec![]);
+            let unique_check=call(&mut *driver,"runQuery",vec![json!(format!("SELECT body FROM {unique_qualified} WHERE email='first@example.test'")),json!({"keepCursor":false})]);
+            assert_eq!(scalar(&unique_check["rows"][0]["cells"][0]),"before");
+            let deleted=call(&mut *driver,"deleteRows",vec![json!(unique_raw),json!([unique_key])]);
+            assert_eq!(deleted["affected"],1);assert_eq!(deleted["ok"],true);
+            call(&mut *driver,"rollbackTransaction",vec![]);
+            assert_eq!(call(&mut *driver,"countRows",vec![json!(unique_raw)]),2);
+
+            let composite_metadata=call(&mut *driver,"describeTable",vec![json!(composite_raw)]);
+            assert_eq!(composite_metadata["primaryKey"],json!([]));
+            assert_eq!(composite_metadata["rowIdentifierColumns"],json!(["tenant_id","code"]));
+            let composite_key=json!({"tenant_id":{"kind":"number","value":7},"code":{"kind":"text","text":"A-1"}});
+            let updated=call(&mut *driver,"applyEdits",vec![json!(composite_raw),json!([{"keyValues":composite_key,"changes":{"body":{"kind":"text","text":"changed"}}}])]);
+            assert_eq!(updated["affected"],1);assert_eq!(updated["ok"],true);
+            call(&mut *driver,"rollbackTransaction",vec![]);
+            let deleted=call(&mut *driver,"deleteRows",vec![json!(composite_raw),json!([composite_key])]);
+            assert_eq!(deleted["affected"],1);assert_eq!(deleted["ok"],true);
+            call(&mut *driver,"rollbackTransaction",vec![]);
+            assert_eq!(call(&mut *driver,"countRows",vec![json!(composite_raw)]),2);
+
+            for (raw,qualified) in [(&nullable_raw,&nullable_qualified),(&prefix_raw,&prefix_qualified),(&no_key_raw,&no_key_qualified)] {
+                let metadata=call(&mut *driver,"describeTable",vec![json!(raw)]);
+                assert_eq!(metadata["rowIdentifierColumns"],json!([]),"{raw}");
+                assert_eq!(metadata["hasUniqueKey"],false,"{raw}");
+                let attempted=driver.call("previewRowUpdates",vec![json!(raw),json!([{"keyValues":{"optional_code":{"kind":"text","text":"same"}},"changes":{"body":{"kind":"text","text":"unsafe"}}}])]);
+                assert_eq!(attempted.expect_err("nullable, prefix, and absent unique keys must not locate rows").code,"unsupported","{qualified}");
+            }
+
             let duplicate=call(&mut *driver,"runQuery",vec![json!(format!("SELECT id AS same,body AS same FROM {qualified} ORDER BY id")),json!({"limit":1})]);
             assert_eq!(duplicate["columns"][0]["name"],"same");assert_eq!(duplicate["columns"][1]["name"],"same");assert_eq!(duplicate["hasMore"],true);
             let cursor=duplicate["cursorId"].clone();let page=call(&mut *driver,"fetchResultPage",vec![cursor.clone(),json!(1),json!(1)]);assert_eq!(scalar(&page["rows"][0]["cells"][0]).as_f64(),Some(2.0));assert_eq!(page["columns"][1]["name"],"same");
@@ -108,7 +163,7 @@ fn run(dialect:&str){
         call(&mut *driver,"createView",vec![json!(format!("{schema}.{view_name}")),json!(format!("SELECT id FROM {qualified}"))]);assert!(call(&mut *driver,"viewDefinition",vec![json!(view_raw)]).is_string());
     }));
     // Finally: only this run's nonce SQL objects. The fixture DB/container/data remain intact.
-    let _=driver.call("rollbackTransaction",vec![]);let _=driver.call("dropView",vec![json!(view_raw)]);let _=driver.call("dropTable",vec![json!(raw)]);if dialect=="mysql"{let _=driver.call("dropTable",vec![json!(myisam_raw)]);}let _=driver.disconnect();
+    let _=driver.call("rollbackTransaction",vec![]);let _=driver.call("dropView",vec![json!(view_raw)]);let _=driver.call("dropTable",vec![json!(raw)]);if dialect=="mysql"{for table in [&myisam_raw,&unique_raw,&composite_raw,&nullable_raw,&prefix_raw,&no_key_raw]{let _=driver.call("dropTable",vec![json!(table)]);}}let _=driver.disconnect();
     if let Err(panic)=result{std::panic::resume_unwind(panic);}
 
     // Independent cancel handle must work while the worker owns the driver, without its mutex.

@@ -148,22 +148,19 @@ export interface ExplainResult {
 /**
  * 要提交的一次行修改。
  *
- * ===== 为什么用主键值而不是 rowIndex 定位行（这里推翻了我的初版设计）=====
+ * ===== 为什么用唯一行标识值而不是 rowIndex 定位行 =====
  *
- * 初版把 `rowIndex`（行在结果集中的下标）当作行标识，那是错的：
+ * `rowIndex`（行在结果集中的下标）不能作为行标识：
  *
- *   1. **拼不出 WHERE**。UPDATE 语句需要 `WHERE pk = ?`，
- *      而下标根本不存在于数据库里。
- *   2. **下标会漂移**。用户重排序、重新查询、并发插入之后，
- *      第 5 行早已不是当初那行——用它去改数据就是改错行，且无声无息。
- *   3. 这正是 DBeaver 要求 `DBDRowIdentifier` 的原因：
- *      它要的是「能唯一定位一行的那组列值」，不是位置。
+ *   1. **拼不出 WHERE**。UPDATE 语句需要唯一行标识列的值，而下标不存在于数据库里。
+ *   2. **下标会漂移**。用户重排序、重新查询、并发插入之后，第 5 行早已不是当初那行。
+ *   3. 这正是 DBeaver 要求 `DBDRowIdentifier` 的原因：它要的是能唯一定位一行的列值。
  *
- * 所以这里改成携带**主键列的值**。`keyValues` 的每个值都来自结果集本身，
- * 由 adapter 转成 SQL 参数进 WHERE；`changes` 进 SET。
+ * `keyValues` 可以来自主键，也可以来自满足安全条件的非空 UNIQUE 键；每个值都来自
+ * 结果集本身，由 adapter 转成 SQL 参数进 WHERE；`changes` 进 SET。
  */
 export interface RowUpdate {
-  /** 主键列名 → 该行对应列的原值。WHERE 子句的全部内容。 */
+  /** 唯一行标识列名 → 该行对应列的原值。WHERE 子句的全部内容。 */
   readonly keyValues: Readonly<Record<string, CellValue>>
   /** 要改的列名 → 新值。只含被改的列。 */
   readonly changes: Readonly<Record<string, CellValue>>

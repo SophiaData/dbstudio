@@ -535,24 +535,35 @@ export function useWorkbench() {
     const cancelled = await backend.cancelQuery(connectionNode(id), signal)
     setStatus(cancelled ? '已请求取消执行' : '未取消：当前没有正在执行的查询或驱动无法取消', !cancelled)
   }
+  function rowIdentifierNames(description: TableDescription | null): readonly string[] {
+    if (!description) return []
+    if (description.rowIdentifierColumns !== undefined) return description.rowIdentifierColumns
+    return description.columns
+      .filter((column) => column.primaryKeyOrdinal !== null)
+      .sort((a, b) => a.primaryKeyOrdinal! - b.primaryKeyOrdinal!)
+      .map((column) => column.name)
+  }
   function rowKeys(tab: ResultTab, row: ResultRow): Record<string, CellValue> {
-    const keys = tab.description?.columns.filter((c) => c.primaryKeyOrdinal !== null).sort((a, b) => a.primaryKeyOrdinal! - b.primaryKeyOrdinal!) ?? []
-    if (!tab.description?.hasUniqueKey || !keys.length) throw new Error('该结果没有完整主键，只读')
+    const identifierNames = rowIdentifierNames(tab.description)
+    if (!tab.description?.hasUniqueKey || !identifierNames.length) throw new Error('该结果没有可靠唯一行标识，只读')
     const result: Record<string, CellValue> = {}
-    for (const key of keys) {
+    for (const name of identifierNames) {
       const columns = tab.page?.columns ?? []
-      const exact = columns.map((col, i) => col.name === key.name ? i : -1).filter((i) => i >= 0)
-      const matches = exact.length ? exact : columns.map((col, i) => col.name.toLowerCase() === key.name.toLowerCase() ? i : -1).filter((i) => i >= 0)
-      if (matches.length !== 1) throw new Error('主键列不完整或名称有歧义，无法安全修改')
+      const exact = columns.map((col, i) => col.name === name ? i : -1).filter((i) => i >= 0)
+      const matches = exact.length ? exact : columns.map((col, i) => col.name.toLowerCase() === name.toLowerCase() ? i : -1).filter((i) => i >= 0)
+      if (matches.length !== 1) throw new Error('唯一行标识列不完整或名称有歧义，无法安全修改')
       const value = row.cells[matches[0]!]
-      if (!value || value.kind === 'null' || ('truncated' in value && value.truncated)) throw new Error('主键值为空或被截断，无法修改')
-      result[key.name] = value
+      if (!value || value.kind === 'null' || ('truncated' in value && value.truncated)) throw new Error('唯一行标识值为空或被截断，无法修改')
+      result[name] = value
     }
     return result
   }
   function editableSource(tab: ResultTab) {
     const connection = connections.value.find((c) => c.id === tab.connectionId)
-    return !tab.invalidated && Boolean(tab.table?.kind === 'table' && tab.description?.hasUniqueKey && tab.description?.metadataStatus !== 'incomplete' && connection?.connected && connection.capabilities?.supportsInlineEdit)
+    const description = tab.description
+    const writeMetadataIncomplete = description?.writeMetadataStatus === 'incomplete' ||
+      (description?.writeMetadataStatus === undefined && description.metadataStatus === 'incomplete')
+    return !tab.invalidated && Boolean(tab.table?.kind === 'table' && description?.hasUniqueKey && rowIdentifierNames(description).length && !writeMetadataIncomplete && connection?.connected && connection.capabilities?.supportsInlineEdit)
   }
   function canEdit(tab: ResultTab) {
     return !executing.value && !tab.busy && !locks.has(tab.connectionId) && editableSource(tab)
@@ -949,7 +960,7 @@ export function useWorkbench() {
     const settled = await guardLocal(tab, '删除行')
     if (!settled) return
     const keys = identities.map((identity) => settled === 'applied' ? identity.after : identity.before)
-    if (keys.some((key) => Object.values(key).some((value) => value.kind === 'null' || ('truncated' in value && value.truncated)))) throw new Error('修改后的主键为空或被截断，无法安全删除')
+    if (keys.some((key) => Object.values(key).some((value) => value.kind === 'null' || ('truncated' in value && value.truncated)))) throw new Error('修改后的唯一行标识为空或被截断，无法安全删除')
     const result = await backend.deleteRows(tab.table.id, keys)
     await readTransaction(tab.connectionId)
     if (!result.ok) throw new Error('删除部分失败，请回滚当前连接事务')

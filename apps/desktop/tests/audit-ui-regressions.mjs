@@ -124,6 +124,24 @@ async function test(name, run) {
   catch (error) { results.push({ name, passed: false, error: error.stack ?? String(error) }) }
   finally { for (const root of mounted.splice(0)) renderer.render(null, root) }
 }
+await test('grid_edit_uses_non_primary_unique_row_identifier', ({ wb, tab }) => {
+  wb.connections.value[0].dialectId = 'mysql'
+  tab.page.columns.push({ name: 'email', type: 'text' }, { name: 'body', type: 'text' })
+  tab.page.rows[0].cells.push({ kind: 'text', text: 'first@example.test' }, { kind: 'text', text: 'before' })
+  tab.description = {
+    hasUniqueKey: true,
+    rowIdentifierColumns: ['email'],
+    columns: [
+      { name: 'id', typeName: 'INTEGER', nullable: false, primaryKeyOrdinal: null },
+      { name: 'email', typeName: 'VARCHAR(255)', nullable: false, primaryKeyOrdinal: null },
+      { name: 'body', typeName: 'TEXT', nullable: true, primaryKeyOrdinal: null }
+    ]
+  }
+  const keys = wb.rowKeys(tab, tab.page.rows[0])
+  assert.deepEqual(keys, { email: { kind: 'text', text: 'first@example.test' } })
+  wb.stageCell(tab, tab.page.rows[0], 'body', { kind: 'text', text: 'after' })
+  assert.deepEqual(tab.dirty.get(0)?.keyValues, keys)
+})
 
 for (const side of ['source', 'target']) {
   await test(`${side}_switch_synchronously_clears_table_schema_and_plan`, ({ wb }) => {
