@@ -124,8 +124,7 @@ describe('SQL 脚本切分', () => {
   })
 
   test('MySQL 默认字符串中的反斜杠转义不会结束字符串', () => {
-    const mysqlRules = { ...MYSQL_SCRIPT_RULES, supportsBackslashEscapes: true }
-    const statements = splitStatements("SELECT 'it\\'s;ok'; SELECT 2;", mysqlRules)
+    const statements = splitStatements("SELECT 'it\\'s;ok'; SELECT 2;", MYSQL_SCRIPT_RULES)
     expect(statements.map((item) => item.sql)).toEqual(["SELECT 'it\\'s;ok'", 'SELECT 2'])
   })
 
@@ -137,10 +136,7 @@ describe('SQL 脚本切分', () => {
   test('MySQL 默认双引号字符串中的反斜杠转义不会结束字符串', () => {
     const escapedDoubleQuote = String.fromCharCode(92) + '"'
     const first = `SELECT "a${escapedDoubleQuote};b"`
-    const statements = splitStatements(`${first}; SELECT 2;`, {
-      ...MYSQL_SCRIPT_RULES,
-      supportsBackslashEscapes: true
-    })
+    const statements = splitStatements(`${first}; SELECT 2;`, MYSQL_SCRIPT_RULES)
     expect(statements.map((item) => item.sql)).toEqual([first, 'SELECT 2'])
   })
 
@@ -157,11 +153,9 @@ describe('SQL 脚本切分', () => {
     const slash = String.fromCharCode(92)
     const first = `SELECT 'a${slash}';b'`
     const script = `${first}; SELECT 2;`
-    expect(splitStatements(script, {
-      ...MYSQL_SCRIPT_RULES,
-      supportsBackslashEscapes: true
-    }).map((item) => item.sql)).toEqual([first, 'SELECT 2'])
-    expect(() => splitStatements(script, MYSQL_SCRIPT_RULES)).toThrow(/sql_mode 未确认/)
+    expect(splitStatements(script, MYSQL_SCRIPT_RULES).map((item) => item.sql)).toEqual([first, 'SELECT 2'])
+    const unknownRules = { ...MYSQL_SCRIPT_RULES, supportsBackslashEscapes: undefined }
+    expect(() => splitStatements(script, unknownRules)).toThrow(/sql_mode 未确认/)
   })
 
   test('CR-only 换行也递增源行号', () => {

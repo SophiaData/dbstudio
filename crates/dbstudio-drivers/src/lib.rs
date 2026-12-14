@@ -37,7 +37,7 @@ pub fn dialects() -> Value {
     let mysql_rules = json!({
         "lineCommentPrefixes":["--","#"],"blockComment":{"start":"/*","end":"*/"},
         "supportsDollarQuotedStrings":false,"supportsBeginEndBlocks":true,"statementTerminators":[";"],
-        "supportsBacktickIdentifiers":true,"supportsDelimiterDirectives":true
+        "supportsBacktickIdentifiers":true,"supportsBackslashEscapes":true,"supportsDelimiterDirectives":true
     });
     let network_fields = |port: u16, user: bool| {
         let mut fields = vec![json!({"key":"host","label":"主机","kind":"text","required":true}),json!({"key":"port","label":"端口","kind":"number","required":true,"default":port})];

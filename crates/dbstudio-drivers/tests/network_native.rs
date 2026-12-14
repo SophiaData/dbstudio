@@ -51,6 +51,11 @@ fn truncated_grid_values_cannot_be_written_back(){
     assert_eq!(n::blob_cell(&[1;300],false)["truncated"],true);
 }
 #[test]
+fn mysql_dialect_rules_declare_default_backslash_mode(){
+    let mysql=dbstudio_drivers::dialects().as_array().unwrap().iter().find(|item|item["id"]=="mysql").unwrap();
+    assert_eq!(mysql["scriptRules"]["supportsBackslashEscapes"],json!(true));
+}
+#[test]
 fn tls_modes_are_explicit_and_ssh_requires_pin_before_network(){
     let pg=config("postgresql",json!({}));assert!(matches!(tls::mode(&pg,true).unwrap(),tls::TlsMode::Require));
     let my=config("mysql",json!({}));assert!(matches!(tls::mode(&my,false).unwrap(),tls::TlsMode::Disable));

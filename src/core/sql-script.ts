@@ -63,6 +63,10 @@ export const MYSQL_SCRIPT_RULES: SqlScriptRules = {
   supportsBeginEndBlocks: true,
   statementTerminators: [';'],
   supportsBacktickIdentifiers: true,
+  // MySQL's default mode treats backslashes as string escapes. Callers that
+  // know the session uses NO_BACKSLASH_ESCAPES can override this to false;
+  // undefined remains reserved for an explicitly unknown session mode.
+  supportsBackslashEscapes: true,
   supportsDelimiterDirectives: true
 }
 
