@@ -496,8 +496,8 @@ impl MysqlDriver {
             if expressions_ok{
                 let candidate_values=candidates.into_iter().map(|(name,(columns,prefix,expression))|(name,columns,prefix,expression)).collect::<Vec<_>>();
                 let primary=result["primaryKey"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
-                if let Some(identifier)=choose_row_identifier(result["columns"].as_array().unwrap(),&primary,&candidate_values){result["rowIdentifierColumns"]=json!(identifier);result["hasUniqueKey"]=true;}
-                else if primary.is_empty(){result["rowIdentifierColumns"]=json!([]);result["hasUniqueKey"]=false;}
+                if let Some(identifier)=choose_row_identifier(result["columns"].as_array().unwrap(),&primary,&candidate_values){result["rowIdentifierColumns"]=json!(identifier);result["hasUniqueKey"]=json!(true);}
+                else if primary.is_empty(){result["rowIdentifierColumns"]=json!([]);result["hasUniqueKey"]=json!(false);}
             }
         },
         Err(error)=>metadata_failure(&mut metadata_errors,"indexes",error),
