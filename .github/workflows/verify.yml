@@ -170,6 +170,10 @@ jobs:
           needs.changes.outputs.native == 'true' &&
           needs.node.result == 'success' && needs.frontend.result == 'success' }}
     uses: ./.github/workflows/native-verify.yml
+    with:
+      # The current PR arm64 runner pool is capacity constrained; use Intel for
+      # PRs while retaining the complete desktop evidence on main pushes.
+      macos_runner: ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-15' }}
 
   windows:
     name: Windows WebView checks

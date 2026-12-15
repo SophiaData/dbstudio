@@ -1,10 +1,10 @@
 # Native desktop CI
 
-新增 native-verify workflow 验证 Tauri＋Vue＋Rust 入口，可由 main push、pull request、手动或其他 workflow 调用。它不发布应用、不需要仓库密码或签名密钥，既有 verify workflow 保留旧版参照，release workflow 复用本流程构建原生候选包。
+新增 native-verify workflow 验证 Tauri＋Vue＋Rust 入口，可由 main push、pull request、手动或其他 workflow 调用。它不发布应用、不需要仓库密码或签名密钥，既有 verify workflow 保留旧版参照，release workflow 复用本流程构建原生候选包。desktop/WebView/production-build 检查保留完整门禁；pull request 通过 reusable-workflow input 使用 `macos-15-intel`，避开当前容量受限的 macOS arm64 runner pool，main push、手动 full native 和 release 默认使用 `macos-15`。release job 仍显式在 `macos-15` 上构建 `aarch64-apple-darwin` 候选包，因此 arm64 产物目标不变；PR 的无目标 production smoke 在 Intel runner 上构建 x86_64。
 
 | Job | 实际门禁 | 不覆盖的范围 |
 | --- | --- | --- |
-| macOS 15 desktop | Rust stable、Node 24、pnpm 11 frozen install；架构边界；portable workspace 单元/集成测试；MySQL acceptance host 契约按 `--list` 匹配数校验实际执行数；带显式 Vue test controller 与 Rust test-hooks 的 Tauri debug 构建；真正 WebView invoke/SQLite smoke；全新生产前端与无 hooks 的 release 二进制 | 应用签名、公证、安装包发布、生产 OS keyring 交互 |
+| macOS desktop（PR: macOS 15 Intel；main/manual/release: macOS 15 arm64） | Rust stable、Node 24、pnpm 11 frozen install；架构边界；portable workspace 单元/集成测试；MySQL acceptance host 契约按 `--list` 匹配数校验实际执行数；带显式 Vue test controller 与 Rust test-hooks 的 Tauri debug 构建；真正 WebView invoke/SQLite smoke；全新 production 前端与无 hooks 的 release smoke 二进制 | PR 的 smoke 二进制在 Intel runner 上为 x86_64；release candidate 的 arm64 DMG 仍由 release workflow 在 `macos-15` 上构建；所有路径均不覆盖应用签名、公证、安装包发布、生产 OS keyring 交互 |
 | Ubuntu 24.04 databases | Docker 专用随机凭据 PostgreSQL/MySQL，随后 Redis TLS/Kafka TLS SASL，最后 SQL verify-full/固定指纹 SSH 与独立取消 | 未配置的模式不计通过；MySQL SSH+verify-full 是显式 unsupported 限制断言 |
 
 macOS smoke 构建只在对应前端步骤设置 `VITE_DBSTUDIO_TEST_HOOKS=1`，再执行：
@@ -31,7 +31,7 @@ node scripts/native-secure-fixture.mjs
 node scripts/native-sql-secure-fixture.mjs
 ```
 
-完整验收按顺序执行这三个脚本，以限制同时运行的数据库数量。该 job 设置 `CARGO_BUILD_JOBS=1` 和 `RUST_TEST_THREADS=1`。
+完整验收按顺序执行这三个脚本，以限制同时运行的数据库数量。该 job 设置 `CARGO_BUILD_JOBS=2` 和 `RUST_TEST_THREADS=1`；Cargo 编译提高到两路，fixture 脚本仍保持数据库测试串行。
 
 `native-database-fixture.mjs` 只有在 Cargo 输出中核实 `postgresql_native_factory_lifecycle` 和 `mysql_native_factory_lifecycle` 均已执行，且唯一一条汇总为 2 passed、0 failed、0 ignored 后，才上报 `network_live` 通过。
 

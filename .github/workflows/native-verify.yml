@@ -9,6 +9,11 @@ on:
         type: choice
         options: [all, databases, sql-security]
         default: all
+      macos_runner:
+        description: 'macOS runner for desktop smoke checks'
+        type: choice
+        options: [macos-15, macos-15-intel]
+        default: macos-15
   workflow_call:
     inputs:
       scope:
@@ -16,6 +21,11 @@ on:
         required: false
         type: string
         default: all
+      macos_runner:
+        description: 'macOS runner for desktop smoke checks'
+        required: false
+        type: string
+        default: macos-15
 
 permissions:
   contents: read
@@ -39,20 +49,25 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Reject unknown reusable-workflow scope
+      - name: Reject unknown reusable-workflow inputs
         env:
           SCOPE: ${{ inputs.scope }}
+          MACOS_RUNNER: ${{ inputs.macos_runner }}
         run: |
           case "$SCOPE" in
             all|databases|sql-security) ;;
             *) echo "Unsupported native verification scope: $SCOPE" >&2; exit 1 ;;
+          esac
+          case "$MACOS_RUNNER" in
+            macos-15|macos-15-intel) ;;
+            *) echo "Unsupported macOS runner: $MACOS_RUNNER" >&2; exit 1 ;;
           esac
 
   desktop-macos:
     needs: validate-scope
     if: ${{ inputs.scope == 'all' }}
     name: macOS native desktop and production build
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
