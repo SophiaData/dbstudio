@@ -38,7 +38,9 @@ concurrency:
 env:
   NATIVE_SCOPE: ${{ inputs.scope || 'all' }}
   CARGO_TERM_COLOR: always
-  CARGO_BUILD_JOBS: '2'
+  # Keep the macOS compiler conservative; the Intel runner has limited
+  # headroom while compiling Tauri's large dependency graph.
+  CARGO_BUILD_JOBS: '1'
   RUST_TEST_THREADS: '1'
   # Native checks do not use the legacy Electron runtime.
   ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
@@ -84,8 +86,17 @@ jobs:
         with:
           shared-key: native-macos
           workspaces: '. -> target'
-      - name: Install native build dependencies
-        run: brew install pkg-config openssl@3 libssh2
+          cache-on-failure: true
+      - name: Install native build dependencies without formula upgrades
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          for formula in pkg-config openssl@3 libssh2; do
+            if ! brew list --formula --versions "$formula" >/dev/null 2>&1; then
+              brew install "$formula"
+            fi
+          done
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix libssh2)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
       - name: Install locked frontend dependencies
         run: pnpm install --frozen-lockfile
       - name: Check desktop and root TypeScript
