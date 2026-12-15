@@ -1,0 +1,186 @@
+name: macOS candidate static installation acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_run_id:
+        description: 'Completed native-release-candidates run containing the verified candidate artifact'
+        required: true
+        type: string
+      candidate_run_attempt:
+        description: 'Attempt number for the candidate run'
+        required: false
+        default: '1'
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: macos-candidate-${{ inputs.candidate_run_id }}-${{ inputs.candidate_run_attempt }}
+  cancel-in-progress: false
+
+env:
+  CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+  CANDIDATE_RUN_ATTEMPT: ${{ inputs.candidate_run_attempt }}
+
+jobs:
+  static-installation:
+    name: macOS arm64 candidate static installation boundary
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate candidate run and locate one artifact
+        id: source
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const runId = process.env.CANDIDATE_RUN_ID;
+            const attempt = process.env.CANDIDATE_RUN_ATTEMPT;
+            if (!/^[1-9][0-9]*$/.test(runId) || !/^[1-9][0-9]*$/.test(attempt)) {
+              throw new Error('Invalid candidate run identity');
+            }
+            const { data: run } = await github.rest.actions.getWorkflowRunAttempt({
+              ...context.repo, run_id: Number(runId), attempt_number: Number(attempt)
+            });
+            if (run.path !== '.github/workflows/release.yml' || run.event !== 'workflow_dispatch' && run.event !== 'push' ||
+                run.status !== 'completed' || run.conclusion !== 'success' ||
+                run.head_repository?.full_name !== `${context.repo.owner}/${context.repo.repo}`) {
+              throw new Error('Candidate must come from a successful native release run in this repository');
+            }
+            const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+              ...context.repo, run_id: Number(runId), per_page: 100
+            });
+            const expected = `verified-native-candidates-${runId}-${attempt}`;
+            const artifact = artifacts.find(item => item.name === expected && !item.expired && item.size_in_bytes > 0);
+            if (!artifact) throw new Error('Verified native candidate artifact is unavailable');
+            core.setOutput('artifact', artifact.name);
+            core.exportVariable('CANDIDATE_SHA', run.head_sha);
+            core.exportVariable('CANDIDATE_EVENT', run.event);
+            core.exportVariable('CANDIDATE_WORKFLOW', run.path);
+      - name: Download the exact release candidate artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.source.outputs.artifact }}
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ github.token }}
+          path: candidate
+      - name: Verify source, version and SHA-256 manifest
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFile } from 'node:fs/promises'
+          import { aggregateCandidates } from './scripts/native-release-gate.mjs'
+          const { version } = JSON.parse(await readFile('package.json', 'utf8'))
+          const gate = JSON.parse(await readFile('candidate/native-gate.json', 'utf8'))
+          if (gate.sha !== process.env.CANDIDATE_SHA || gate.runId !== process.env.CANDIDATE_RUN_ID ||
+              gate.runAttempt !== process.env.CANDIDATE_RUN_ATTEMPT || gate.version !== version) {
+            throw new Error('Candidate source identity mismatch')
+          }
+          await aggregateCandidates('candidate', {
+            version, sha: process.env.CANDIDATE_SHA,
+            runId: process.env.CANDIDATE_RUN_ID,
+            runAttempt: process.env.CANDIDATE_RUN_ATTEMPT
+          })
+          console.log('Candidate source, version and SHA-256 manifest verified.')
+          NODE
+      - name: Mount DMG and inspect copied arm64 application
+        run: |
+          set -euo pipefail
+          mkdir -p out/macos-candidate
+          DMG_COUNT=$(find candidate/mac-arm64 -maxdepth 1 -type f -name '*.dmg' -print | wc -l | tr -d ' ')
+          test "$DMG_COUNT" -eq 1
+          DMG=$(find candidate/mac-arm64 -maxdepth 1 -type f -name '*.dmg' -print -quit)
+          MOUNT=$(mktemp -d)
+          hdiutil attach "$DMG" -readonly -nobrowse -mountpoint "$MOUNT" >/dev/null
+          trap 'hdiutil detach "$MOUNT" -quiet || true; rmdir "$MOUNT" || true' EXIT
+          APP=$(find "$MOUNT" -maxdepth 1 -type d -name '*.app' -print -quit)
+          test -n "$APP"
+          DEST=$(mktemp -d)
+          cp -R "$APP" "$DEST/"
+          COPIED="$DEST/$(basename "$APP")"
+          test -f "$COPIED/Contents/Info.plist"
+          test -x "$COPIED/Contents/MacOS/dbstudio-desktop"
+          RUNNER_ARCH=$(uname -m)
+          TARGET_ARCH='aarch64-apple-darwin'
+          DMG_SHA256=$(shasum -a 256 "$DMG" | awk '{print $1}')
+          COPIED_BINARY_SHA256=$(shasum -a 256 "$COPIED/Contents/MacOS/dbstudio-desktop" | awk '{print $1}')
+          APP_BUNDLE=$(basename "$COPIED")
+          printf 'runnerArch=%s\ntarget=%s\n' "$RUNNER_ARCH" "$TARGET_ARCH" > out/macos-candidate/platform.txt
+          [[ "$RUNNER_ARCH" == 'arm64' ]]
+          [[ "$(file -b "$COPIED/Contents/MacOS/dbstudio-desktop")" == *arm64* ]]
+          plutil -p "$COPIED/Contents/Info.plist" > out/macos-candidate/info-plist.txt
+          file "$COPIED/Contents/MacOS/dbstudio-desktop" > out/macos-candidate/binary.txt
+          export DMG_SHA256 COPIED_BINARY_SHA256 APP_BUNDLE RUNNER_ARCH TARGET_ARCH
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import { readFile, writeFile } from 'node:fs/promises'
+          import { verifyCandidate } from './scripts/native-release-gate.mjs'
+          const gate = JSON.parse(await readFile('candidate/native-gate.json', 'utf8'))
+          assert.equal(gate.schemaVersion, 1)
+          assert.equal(gate.kind, 'verified-native-candidates')
+          const manifest = await verifyCandidate('candidate/mac-arm64', 'mac-arm64', {
+            version: JSON.parse(await readFile('package.json', 'utf8')).version,
+            sha: process.env.CANDIDATE_SHA,
+            runId: process.env.CANDIDATE_RUN_ID,
+            runAttempt: process.env.CANDIDATE_RUN_ATTEMPT
+          })
+          assert.equal(manifest.sha, process.env.CANDIDATE_SHA)
+          assert.equal(manifest.runId, process.env.CANDIDATE_RUN_ID)
+          assert.equal(manifest.runAttempt, process.env.CANDIDATE_RUN_ATTEMPT)
+          assert.equal(gate.sha, manifest.sha)
+          assert.equal(gate.runId, manifest.runId)
+          assert.equal(gate.runAttempt, manifest.runAttempt)
+          assert.equal(process.env.CANDIDATE_WORKFLOW, '.github/workflows/release.yml')
+          assert.ok(['workflow_dispatch', 'push'].includes(process.env.CANDIDATE_EVENT))
+          assert.equal(process.env.RUNNER_ARCH, 'arm64')
+          assert.match(process.env.DMG_SHA256, /^[a-f0-9]{64}$/)
+          assert.match(process.env.COPIED_BINARY_SHA256, /^[a-f0-9]{64}$/)
+          const evidence = {
+            schemaVersion: 1,
+            status: 'passed',
+            sourceWorkflow: process.env.CANDIDATE_WORKFLOW,
+            sourceEvent: process.env.CANDIDATE_EVENT,
+            generatedAt: new Date().toISOString(),
+            boundary: 'static-installation',
+            candidate: {
+              sha: manifest.sha,
+              runId: manifest.runId,
+              runAttempt: manifest.runAttempt,
+              version: manifest.version,
+              target: manifest.target
+            },
+            artifact: {
+              dmg: process.env.DMG_SHA256,
+              appBundle: process.env.APP_BUNDLE,
+              copiedMainBinary: process.env.COPIED_BINARY_SHA256
+            },
+            checks: {
+              dmgMountedReadOnly: true,
+              appCopiedToTemporaryDirectory: true,
+              arm64Runner: true,
+              arm64Binary: true,
+              infoPlistPresent: true,
+              mainBinaryPresent: true
+            },
+            firstLaunch: 'not-run',
+            signing: 'not-run',
+            notarization: 'not-run',
+            keyring: 'not-run',
+            interactiveGui: 'not-run'
+          }
+          await writeFile('out/macos-candidate/status.json', JSON.stringify(evidence, null, 2) + '\n')
+          NODE
+          printf '%s\n' 'static-installation: passed' > out/macos-candidate/status.txt
+          printf '%s\n' 'first-launch/signing/notarization/keyring/interactive-GUI: not-run' >> out/macos-candidate/status.txt
+      - name: Upload static installation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-candidate-static-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/macos-candidate/
+          if-no-files-found: error
+          retention-days: 14

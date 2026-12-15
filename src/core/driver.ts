@@ -376,7 +376,7 @@ export interface DriverAdapter {
    * 实现要求（都来自剖析结论）：
    *   - 必须用**参数化**语句，不许字符串拼接值（注入面）
    *   - 表名/列名必须走方言的 `quoteIdentifier`
-   *   - 缺唯一键时**直接拒绝**（对应 DBeaver 的 "No unique key defined"）
+   *   - 缺可靠唯一行标识时**直接拒绝**（对应 DBeaver 的 "No unique key defined"）
    *   - 进入事务后保持打开，直到显式 `commitTransaction` / `rollbackTransaction`
    *   - 任何一行失败时，整批应可回滚（不能留下改了一半的状态）
    */
@@ -426,7 +426,7 @@ export interface DriverAdapter {
   importBatch(tableId: string, batch: ImportBatch): Promise<ImportBatchResult>
 
   /**
-   * 按主键批量删除行。**不自动提交**。
+   * 按可靠唯一行标识批量删除行。**不自动提交**。
    *
    * `keys` 是「一组 WHERE 条件的集合」，每个元素定位一行（与 RowUpdate.keyValues
    * 同构）。空数组**必须被拒绝**——空 WHERE 的 DELETE 会删掉整张表，
@@ -602,12 +602,14 @@ export interface DialectField {
    * ===== 为什么需要它（而不是让用户手写字符串）=====
    *
    * 有些连接参数是**闭集**，典型就是 PostgreSQL 的 `sslmode`
-   * （disable / allow / prefer / require / verify-ca / verify-full）。
+   * （disable / require / verify-ca / verify-full）。`allow` / `prefer` 会允许
+   * plaintext fallback，在 native driver 中明确拒绝，不作为安全选项展示。
    * 让用户自由输入会带来两类问题：
    *   1. 拼错（`verify_full`、`required`）——错误只会到连接时才暴露，
    *      而用户已经填完整个表单、点了「连接」，反馈链路很长；
-   *   2. 各取值之间的语义差别很细微（`require` 与 `verify-ca` 差在**要不要校验证书**），
-   *      纯输入框没有任何提示，用户只能靠猜。
+   *   2. 各取值之间的语义差别很细微（`require` 只要求加密，不验证证书/主机名；
+   *      `verify-ca` 验证证书链但不验证主机名；`verify-full` 两者都验证），纯输入框没有任何提示，
+   *      用户只能靠猜。
    *
    * 用下拉框把「可选集合」变成**可枚举的契约**，UI 负责渲染成 select，
    * adapter 仍然要校验（UI 不是唯一入口，SDK 用户可以绕过它）。

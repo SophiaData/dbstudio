@@ -11,7 +11,16 @@ fn error(error:mysql::Error)->DriverError{
     match error {
         mysql::Error::MySqlError(e)=>{
             if e.code==1317{return DriverError::new("cancelled","MySQL操作已取消");}
-            DriverError::new("driver-error",format!("MySQL操作失败(SQLSTATE {}, code {})",e.state,e.code))
+            // Keep server-side failure semantics visible to metadata callers. In
+            // particular, an information_schema denial must not look like an empty
+            // result and a version-missing column must not look like a valid schema.
+            let code=match e.code{
+                1044|1045|1142|1143|1227=>"permission-denied",
+                1064|1054|1109|1235|1286=>"unsupported",
+                1146=>"not-found",
+                _=>"driver-error",
+            };
+            DriverError::new(code,format!("MySQL操作失败(SQLSTATE {}, code {})",e.state,e.code))
         },_=>DriverError::new("connection_failed","MySQL连接或协议操作失败")
     }
 }
@@ -245,17 +254,25 @@ fn edit_result(total:u64,outcomes:Vec<Value>,in_transaction:bool)->Value{
 }
 pub struct MysqlDriver {conn:Conn,cursors:HashMap<String,Cursor>,sequence:u64,session_epoch:u64,active:bool,pending:u64,import_active:bool,import_failed:bool,import_next:u64,import_target:Option<String>,running:Arc<AtomicBool>,cancel:CancelHandle,_tunnel:Option<Arc<SshTunnel>>,database:String}
 pub fn connect(config:&ConnectionConfig,secrets:&SecretMap)->DriverResult<Box<dyn Driver>>{
-    let host=n::option(config,"host","127.0.0.1");let port=n::port(config,"port",3306)?;
-    let database=n::option(config,"database","");if database.is_empty(){return Err(DriverError::invalid("缺少数据库名"));}
-    let mode=tls::mode(config,false)?;let tunnel=tunnel::open(config,secrets,&host,port)?.map(Arc::new);
-    if tunnel.is_some()&&mode==TlsMode::VerifyFull{return Err(DriverError::unsupported("MySQL SSH隧道下verify-full的原始主机名校验尚未迁移"));}
+    let host=n::option_checked(config,"host","127.0.0.1")?;let port=n::port(config,"port",3306)?;
+    let database=n::option_checked(config,"database","")?;if database.is_empty(){return Err(DriverError::invalid("缺少数据库名"));}
+    // Validate the database user before opening an SSH tunnel. Configuration
+    // errors must not cause DNS/TCP/SSH side effects on the MySQL path.
+    let user=n::option_checked(config,"user","root")?;
+    let mode=tls::mode(config,false)?;
+    // Validate every TLS/CA combination and the unsupported SSH hostname case before
+    // opening either an SSH socket or a database connection. `mysql::SslOpts` only
+    // accepts a path, so the shared preflight also rejects malformed/non-regular CA files.
+    let ca=if mode==TlsMode::Disable{None}else{tls::mysql_ca_path(config,mode)?};
+    let ssh_enabled=tunnel::configured_host(config)?.is_some();
+    if ssh_enabled&&mode==TlsMode::VerifyFull{return Err(DriverError::unsupported("MySQL SSH隧道下verify-full的原始主机名校验尚未迁移"));}
+    let tunnel=tunnel::open(config,secrets,&host,port)?.map(Arc::new);
     let ssl=if mode==TlsMode::Disable{None}else{
-        let ca=n::option(config,"sslrootcert","");
         let mut opts=SslOpts::default().with_danger_accept_invalid_certs(mode==TlsMode::Require).with_danger_skip_domain_validation(mode==TlsMode::Require||mode==TlsMode::VerifyCa);
-        if !ca.is_empty(){let info=std::fs::metadata(&ca).map_err(|_|DriverError::new("connection_failed","无法读取TLS CA文件"))?;if !info.is_file()||info.len()>1024*1024{return Err(DriverError::invalid("TLS CA必须是最多1MiB的普通文件"));}opts=opts.with_root_cert_path(Some(std::path::PathBuf::from(ca)));}Some(opts)
+        if let Some(ca)=ca{opts=opts.with_root_cert_path(Some(std::path::PathBuf::from(ca)));}Some(opts)
     };
     let opts=Opts::from(OptsBuilder::default().ip_or_hostname(Some(if tunnel.is_some(){"127.0.0.1".into()}else{host})).tcp_port(tunnel.as_ref().map(|t|t.port).unwrap_or(port))
-        .user(Some(n::option(config,"user","root"))).pass(secrets.get("dbPassword").and_then(Value::as_str).map(str::to_owned))
+        .user(Some(user)).pass(secrets.get("dbPassword").and_then(Value::as_str).map(str::to_owned))
         .db_name(Some(database.clone())).ssl_opts(ssl).tcp_connect_timeout(Some(n::timeout())).read_timeout(Some(n::timeout())).write_timeout(Some(n::timeout())).prefer_socket(false));
     let mut conn=connect_options(&opts).map_err(error)?;conn.query_drop("SET NAMES utf8mb4").map_err(error)?;
     let id=conn.connection_id();let running=Arc::new(AtomicBool::new(false));let flag=running.clone();
@@ -271,6 +288,39 @@ pub fn connect(config:&ConnectionConfig,secrets:&SecretMap)->DriverResult<Box<dy
     });
     Ok(Box::new(MysqlDriver{conn,cursors:HashMap::new(),sequence:0,session_epoch:0,active:false,pending:0,import_active:false,import_failed:false,import_next:0,import_target:None,running,cancel,_tunnel:tunnel,database:database.clone()}))
 }
+fn metadata_incomplete(description:&Value)->DriverResult<()> {
+    let incomplete=description.get("writeMetadataStatus").and_then(Value::as_str)==Some("incomplete") ||
+        (description.get("writeMetadataStatus").is_none() && description.get("metadataStatus").and_then(Value::as_str)==Some("incomplete"));
+    if incomplete {
+        return Err(DriverError::new("metadata-incomplete","MySQL写入所需元数据不完整，无法安全生成或执行写入计划；请检查metadataErrors后重试"));
+    }
+    Ok(())
+}
+fn metadata_failure(failures:&mut Vec<Value>,section:&str,error:DriverError){
+    failures.push(json!({"section":section,"code":error.code,"message":error.message}));
+}
+/// Chooses the only row-identifier semantics the writer can safely use:
+/// PRIMARY KEY first, then a deterministic non-null, non-prefix, non-expression
+/// UNIQUE index. Nullable MySQL UNIQUE columns cannot identify a row because
+/// MySQL permits multiple NULL values in a UNIQUE index.
+fn choose_row_identifier(
+    table_columns:&[Value],
+    primary:&[String],
+    candidates:&[(String,Vec<String>,bool,bool)],
+)->Option<Vec<String>>{
+    if !primary.is_empty(){return Some(primary.to_vec());}
+    candidates.iter()
+        .filter(|(_,index_columns,has_prefix,has_expression)|{
+            !*has_prefix&&!*has_expression&&!index_columns.is_empty()&&index_columns.iter().all(|name|
+                columns_metadata(table_columns,name).is_some_and(|column|column.get("nullable").and_then(Value::as_bool)==Some(false)))
+        })
+        .min_by(|left,right|left.0.cmp(&right.0))
+        .map(|(_,columns,_,_)|columns.clone())
+}
+fn columns_metadata<'a>(columns:&'a [Value],name:&str)->Option<&'a Value>{
+    columns.iter().find(|column|column.get("name").and_then(Value::as_str)==Some(name))
+}
+
 impl MysqlDriver {
     // Prepared statements retain their prepare-time database. Give the bounded
     // client cache a new key after USE, without resetting the connection/transaction.
@@ -390,11 +440,14 @@ impl MysqlDriver {
         if rows.is_empty(){return Err(DriverError::new("not-found","表不存在"));}
         let columns:Vec<_>=rows.iter().map(|r|{let ordinal:u64=r.get(4).unwrap_or(0);let extra:String=r.get(5).unwrap_or_default();json!({"name":r.get::<String,_>(0).unwrap_or_default(),"typeName":r.get::<String,_>(1).unwrap_or_default(),"nullable":r.get::<String,_>(2).unwrap_or_default()=="YES","defaultValue":r.get::<Option<String>,_>(3).flatten(),"primaryKeyOrdinal":if ordinal==0{Value::Null}else{json!(ordinal)},"generated":if extra.to_ascii_lowercase().contains("virtual generated"){json!("virtual")}else if extra.to_ascii_lowercase().contains("stored generated"){json!("stored")}else{Value::Null},"identity":if extra.to_ascii_lowercase().contains("auto_increment"){json!("by-default")}else{Value::Null},"autoIncrement":extra.to_ascii_lowercase().contains("auto_increment"),"requiredOnInsert":r.get::<String,_>(2).unwrap_or_default()=="NO"&&r.get::<Option<String>,_>(3).flatten().is_none()&&!extra.contains("auto_increment")&&!extra.contains("GENERATED")})}).collect();
         let mut keys:Vec<_>=rows.iter().filter(|r|r.get::<u64,_>(4).unwrap_or(0)>0).collect();keys.sort_by_key(|r|r.get::<u64,_>(4).unwrap_or(0));let keys:Vec<String>=keys.into_iter().map(|r|r.get(0).unwrap_or_default()).collect();
-        let mut result=json!({"id":id,"columns":columns,"primaryKey":keys,"hasUniqueKey":!keys.is_empty()});
-        // MySQL partitions are invisible in the column/index metadata above: a partitioned
-        // table reads exactly like a plain one. Read information_schema.PARTITIONS so the
-        // tree and the DDL dialog can show partitioning instead of silently dropping it.
-        if let Ok(rows)=self.query("SELECT PARTITION_NAME,PARTITION_METHOD,PARTITION_EXPRESSION,PARTITION_DESCRIPTION,SUBPARTITION_METHOD,SUBPARTITION_EXPRESSION,TABLE_ROWS,PARTITION_ORDINAL_POSITION FROM information_schema.PARTITIONS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY PARTITION_ORDINAL_POSITION",&[json!(schema),json!(table)]){
+        let has_primary=!keys.is_empty();
+        let initial_identifier=if has_primary{keys.clone()}else{Vec::new()};
+        let mut result=json!({"id":id,"columns":columns,"primaryKey":keys,"rowIdentifierColumns":initial_identifier,"hasUniqueKey":has_primary});
+        let mut metadata_errors:Vec<Value>=Vec::new();
+        // Partition metadata is optional for ordinary browsing, but failures are
+        // retained so callers cannot mistake unknown metadata for no partitions.
+        match self.query("SELECT PARTITION_NAME,PARTITION_METHOD,PARTITION_EXPRESSION,PARTITION_DESCRIPTION,SUBPARTITION_METHOD,SUBPARTITION_EXPRESSION,TABLE_ROWS,PARTITION_ORDINAL_POSITION FROM information_schema.PARTITIONS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY PARTITION_ORDINAL_POSITION",&[json!(schema),json!(table)]){
+        Ok(rows)=>{
             let mut partitions:Vec<Value>=Vec::new();let mut method=None;let mut expression=None;let mut sub_method=None;let mut sub_expression=None;
             for row in rows{
                 let name:Option<String>=row.get::<Option<String>,_>(0).flatten();
@@ -408,10 +461,7 @@ impl MysqlDriver {
                 if expression.is_none(){expression=row_expression.clone();}
                 if sub_method.is_none(){sub_method=row_sub_method.clone();}
                 if sub_expression.is_none(){sub_expression=row_sub_expression.clone();}
-                // A non-partitioned table still yields one row with a NULL partition name.
                 if let Some(name)=name{
-                    // 子分区表在信息架构里每个子分区一行：同一个分区会出现多次。
-                    // 按分区名聚合，行数相加，否则目录树会出现重复节点。
                     if let Some(existing)=partitions.iter_mut().find(|item|item.get("name").and_then(Value::as_str)==Some(name.as_str())){
                         let merged=existing.get("rows").and_then(Value::as_u64).unwrap_or(0)+table_rows.unwrap_or(0);
                         existing["rows"]=json!(merged);
@@ -421,38 +471,66 @@ impl MysqlDriver {
                     }
                 }
             }
-            if !partitions.is_empty(){
-                result["partitions"]=json!({"method":method,"expression":expression,"subpartitionMethod":sub_method,"subpartitionExpression":sub_expression,"items":partitions});
-            }
+            if !partitions.is_empty(){result["partitions"]=json!({"method":method,"expression":expression,"subpartitionMethod":sub_method,"subpartitionExpression":sub_expression,"items":partitions});}
+        },
+        Err(error)=>metadata_failure(&mut metadata_errors,"partitions",error),
         }
-        if let Ok(rows)=self.query("SELECT INDEX_NAME,NON_UNIQUE,SEQ_IN_INDEX,COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY INDEX_NAME,SEQ_IN_INDEX",&[json!(schema),json!(table)]){
-            let mut groups:std::collections::BTreeMap<String,Value>=std::collections::BTreeMap::new();let mut has_expression=false;
-            for row in rows{let name:String=row.get(0).unwrap_or_default();let non_unique:u64=row.get(1).unwrap_or(1);let col:Option<String>=row.get::<Option<String>,_>(3).flatten();
-                let index=groups.entry(name.clone()).or_insert_with(||json!({"name":name,"unique":non_unique==0,"columns":[],"expression":null,"predicate":null}));
-                if let Some(col)=col{index["columns"].as_array_mut().unwrap().push(json!(col));}else{has_expression=true;}
+        match self.query("SELECT INDEX_NAME,NON_UNIQUE,SEQ_IN_INDEX,COLUMN_NAME,SUB_PART FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY INDEX_NAME,SEQ_IN_INDEX",&[json!(schema),json!(table)]){
+        Ok(rows)=>{
+            let mut groups:std::collections::BTreeMap<String,Value>=std::collections::BTreeMap::new();
+            let mut candidates:std::collections::BTreeMap<String,(Vec<String>,bool,bool)>=std::collections::BTreeMap::new();
+            let mut has_expression=false;
+            for row in rows{let name:String=row.get(0).unwrap_or_default();let non_unique:u64=row.get(1).unwrap_or(1);let col:Option<String>=row.get::<Option<String>,_>(3).flatten();let prefix:Option<u64>=row.get::<Option<u64>,_>(4).flatten();
+                let unique=non_unique==0;
+                let index=groups.entry(name.clone()).or_insert_with(||json!({"name":name,"unique":unique,"columns":[],"expression":null,"predicate":null}));
+                if let Some(col)=col{index["columns"].as_array_mut().unwrap().push(json!(col.clone()));if unique&&name!="PRIMARY"{let candidate=candidates.entry(name.clone()).or_insert((Vec::new(),false,false));candidate.0.push(col);if prefix.is_some(){candidate.1=true;}}}else{has_expression=true;if unique&&name!="PRIMARY"{candidates.entry(name.clone()).or_insert((Vec::new(),false,true)).2=true;}}
+                if prefix.is_some()&&unique&&name!="PRIMARY"{candidates.entry(name.clone()).or_insert((Vec::new(),false,false)).1=true;}
             }
-            if has_expression{
-                if let Ok(expressions)=self.query("SELECT INDEX_NAME,EXPRESSION FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND EXPRESSION IS NOT NULL ORDER BY INDEX_NAME,SEQ_IN_INDEX",&[json!(schema),json!(table)]){
-                    for row in expressions{let name:String=row.get(0).unwrap_or_default();let expr:String=row.get(1).unwrap_or_default();if let Some(index)=groups.get_mut(&name){let old=index["expression"].as_str().unwrap_or("");index["expression"]=json!(if old.is_empty(){expr}else{format!("{old}, {expr}")});}}
-                    result["indexes"]=json!(groups.into_values().collect::<Vec<_>>());
+            let expressions_ok=if has_expression{
+                match self.query("SELECT INDEX_NAME,EXPRESSION FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND EXPRESSION IS NOT NULL ORDER BY INDEX_NAME,SEQ_IN_INDEX",&[json!(schema),json!(table)]){
+                    Ok(expressions)=>{for row in expressions{let name:String=row.get(0).unwrap_or_default();let expr:String=row.get(1).unwrap_or_default();if let Some(index)=groups.get_mut(&name){let old=index["expression"].as_str().unwrap_or("");index["expression"]=json!(if old.is_empty(){expr}else{format!("{old}, {expr}")});}}true},
+                    Err(error)=>{metadata_failure(&mut metadata_errors,"indexExpressions",error);false},
                 }
-            }else{result["indexes"]=json!(groups.into_values().collect::<Vec<_>>());}
+            }else{true};
+            result["indexes"]=json!(groups.into_values().collect::<Vec<_>>());
+            if expressions_ok{
+                let candidate_values=candidates.into_iter().map(|(name,(columns,prefix,expression))|(name,columns,prefix,expression)).collect::<Vec<_>>();
+                let primary=result["primaryKey"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+                if let Some(identifier)=choose_row_identifier(result["columns"].as_array().unwrap(),&primary,&candidate_values){result["rowIdentifierColumns"]=json!(identifier);result["hasUniqueKey"]=json!(true);}
+                else if primary.is_empty(){result["rowIdentifierColumns"]=json!([]);result["hasUniqueKey"]=json!(false);}
+            }
+        },
+        Err(error)=>metadata_failure(&mut metadata_errors,"indexes",error),
         }
-        if let Ok(rows)=self.query("SELECT t.CONSTRAINT_NAME,k.COLUMN_NAME FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.KEY_COLUMN_USAGE k ON k.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND k.TABLE_NAME=t.TABLE_NAME AND k.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=? AND t.TABLE_NAME=? AND t.CONSTRAINT_TYPE='UNIQUE' ORDER BY t.CONSTRAINT_NAME,k.ORDINAL_POSITION",&[json!(schema),json!(table)]){
+        match self.query("SELECT t.CONSTRAINT_NAME,k.COLUMN_NAME FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.KEY_COLUMN_USAGE k ON k.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND k.TABLE_NAME=t.TABLE_NAME AND k.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=? AND t.TABLE_NAME=? AND t.CONSTRAINT_TYPE='UNIQUE' ORDER BY t.CONSTRAINT_NAME,k.ORDINAL_POSITION",&[json!(schema),json!(table)]){
+        Ok(rows)=>{
             let mut groups:std::collections::BTreeMap<String,Vec<String>>=std::collections::BTreeMap::new();for row in rows{groups.entry(row.get(0).unwrap_or_default()).or_default().push(row.get(1).unwrap_or_default());}result["uniqueConstraints"]=json!(groups.into_iter().map(|(name,columns)|json!({"name":name,"columns":columns})).collect::<Vec<_>>());
+        },
+        Err(error)=>metadata_failure(&mut metadata_errors,"uniqueConstraints",error),
         }
-        if let Ok(rows)=self.query("SELECT k.CONSTRAINT_NAME,k.COLUMN_NAME,k.REFERENCED_TABLE_SCHEMA,k.REFERENCED_TABLE_NAME,k.REFERENCED_COLUMN_NAME,r.UPDATE_RULE,r.DELETE_RULE FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r ON r.CONSTRAINT_SCHEMA=k.CONSTRAINT_SCHEMA AND r.TABLE_NAME=k.TABLE_NAME AND r.CONSTRAINT_NAME=k.CONSTRAINT_NAME WHERE k.TABLE_SCHEMA=? AND k.TABLE_NAME=? AND k.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY k.CONSTRAINT_NAME,k.ORDINAL_POSITION",&[json!(schema),json!(table)]){
-            let mut groups:std::collections::BTreeMap<String,Value>=std::collections::BTreeMap::new();for row in rows{
-                let name:String=row.get(0).unwrap_or_default();let fk=groups.entry(name.clone()).or_insert_with(||json!({"name":name,"columns":[],"referencedSchema":row.get::<String,_>(2).unwrap_or_default(),"referencedTable":row.get::<String,_>(3).unwrap_or_default(),"referencedColumns":[],"onUpdate":row.get::<String,_>(5).unwrap_or_default(),"onDelete":row.get::<String,_>(6).unwrap_or_default()}));
-                fk["columns"].as_array_mut().unwrap().push(json!(row.get::<String,_>(1).unwrap_or_default()));fk["referencedColumns"].as_array_mut().unwrap().push(json!(row.get::<String,_>(4).unwrap_or_default()));
-            }result["foreignKeys"]=json!(groups.into_values().collect::<Vec<_>>());
+        match self.query("SELECT k.CONSTRAINT_NAME,k.COLUMN_NAME,k.REFERENCED_TABLE_SCHEMA,k.REFERENCED_TABLE_NAME,k.REFERENCED_COLUMN_NAME,r.UPDATE_RULE,r.DELETE_RULE FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r ON r.CONSTRAINT_SCHEMA=k.CONSTRAINT_SCHEMA AND r.TABLE_NAME=k.TABLE_NAME AND r.CONSTRAINT_NAME=k.CONSTRAINT_NAME WHERE k.TABLE_SCHEMA=? AND k.TABLE_NAME=? AND k.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY k.CONSTRAINT_NAME,k.ORDINAL_POSITION",&[json!(schema),json!(table)]){
+            Ok(rows)=>{
+                let mut groups:std::collections::BTreeMap<String,Value>=std::collections::BTreeMap::new();for row in rows{
+                    let name:String=row.get(0).unwrap_or_default();let fk=groups.entry(name.clone()).or_insert_with(||json!({"name":name,"columns":[],"referencedSchema":row.get::<String,_>(2).unwrap_or_default(),"referencedTable":row.get::<String,_>(3).unwrap_or_default(),"referencedColumns":[],"onUpdate":row.get::<String,_>(5).unwrap_or_default(),"onDelete":row.get::<String,_>(6).unwrap_or_default()}));
+                    fk["columns"].as_array_mut().unwrap().push(json!(row.get::<String,_>(1).unwrap_or_default()));fk["referencedColumns"].as_array_mut().unwrap().push(json!(row.get::<String,_>(4).unwrap_or_default()));
+                }result["foreignKeys"]=json!(groups.into_values().collect::<Vec<_>>());
+            },
+            Err(error)=>metadata_failure(&mut metadata_errors,"foreignKeys",error),
         }
-        if let Ok(rows)=self.query("SELECT t.CONSTRAINT_NAME,c.CHECK_CLAUSE FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=? AND t.TABLE_NAME=? AND t.CONSTRAINT_TYPE='CHECK' ORDER BY t.CONSTRAINT_NAME",&[json!(schema),json!(table)]){
-            result["checks"]=json!(rows.iter().map(|r|json!({"name":r.get::<String,_>(0).unwrap_or_default(),"expression":r.get::<String,_>(1).unwrap_or_default()})).collect::<Vec<_>>());
+        match self.query("SELECT t.CONSTRAINT_NAME,c.CHECK_CLAUSE FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=? AND t.TABLE_NAME=? AND t.CONSTRAINT_TYPE='CHECK' ORDER BY t.CONSTRAINT_NAME",&[json!(schema),json!(table)]){
+            Ok(rows)=>result["checks"]=json!(rows.iter().map(|r|json!({"name":r.get::<String,_>(0).unwrap_or_default(),"expression":r.get::<String,_>(1).unwrap_or_default()})).collect::<Vec<_>>()),
+            Err(error)=>metadata_failure(&mut metadata_errors,"checks",error),
         }
-        if let Ok(rows)=self.query("SELECT TRIGGER_NAME,ACTION_TIMING,EVENT_MANIPULATION,ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE=? ORDER BY TRIGGER_NAME",&[json!(schema),json!(table)]){
-            result["triggers"]=json!(rows.iter().map(|r|json!({"name":r.get::<String,_>(0).unwrap_or_default(),"timing":r.get::<String,_>(1).unwrap_or_default(),"event":r.get::<String,_>(2).unwrap_or_default(),"statement":r.get::<String,_>(3).unwrap_or_default(),"enabled":true,"when":null})).collect::<Vec<_>>());
+        match self.query("SELECT TRIGGER_NAME,ACTION_TIMING,EVENT_MANIPULATION,ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE=? ORDER BY TRIGGER_NAME",&[json!(schema),json!(table)]){
+            Ok(rows)=>result["triggers"]=json!(rows.iter().map(|r|json!({"name":r.get::<String,_>(0).unwrap_or_default(),"timing":r.get::<String,_>(1).unwrap_or_default(),"event":r.get::<String,_>(2).unwrap_or_default(),"statement":r.get::<String,_>(3).unwrap_or_default(),"enabled":true,"when":null})).collect::<Vec<_>>()),
+            Err(error)=>metadata_failure(&mut metadata_errors,"triggers",error),
         }
+        // An optional metadata query that fails must not be interpreted as an
+        // empty section: write planning is unsafe until metadata is complete.
+        let required=["indexes","uniqueConstraints","foreignKeys","checks","triggers"];
+        let missing:Vec<Value>=required.iter().filter(|key|!result.get(*key).is_some()).map(|key|json!(key)).collect();
+        if missing.is_empty()&&metadata_errors.is_empty(){result["metadataStatus"]=json!("complete");}
+        else{result["metadataStatus"]=json!("incomplete");result["metadataErrors"]=json!({"missingSections":missing,"failures":metadata_errors});}
         Ok(result)
     }
     fn children(&mut self,id:Option<&str>)->DriverResult<Value>{
@@ -501,7 +579,7 @@ impl MysqlDriver {
         if self.import_failed{return Err(DriverError::invalid("导入已失败，请先回滚"));}
         if self.active&&!self.import_active{return Err(DriverError::invalid("已有用户事务，不能开始导入"));}
         self.require_transactional_table(id)?;
-        let description=self.describe(id)?;let plan=n::import_plan(batch,&description)?;
+        let description=self.describe(id)?;metadata_incomplete(&description)?;let plan=n::import_plan(batch,&description)?;
         if plan.batch_index!=self.import_next{return Err(DriverError::invalid("导入批次必须从0开始并连续执行"));}
         if self.import_target.as_deref().is_some_and(|target|target!=id){return Err(DriverError::invalid("导入事务不能切换目标表"));}
         if !self.import_active{self.begin()?;self.import_active=true;self.import_target=Some(id.into());}
@@ -520,26 +598,25 @@ impl MysqlDriver {
         if self.import_active{return Err(DriverError::invalid("导入事务期间不能混入网格编辑"));}
         if !id.starts_with("table:"){return Err(DriverError::unsupported("视图不能插入行"));}
         self.require_transactional_table(id)?;
-        let description=self.describe(id)?;let values=input.as_object().ok_or_else(||DriverError::invalid("插入值无效"))?;
+        let description=self.describe(id)?;metadata_incomplete(&description)?;let values=input.as_object().ok_or_else(||DriverError::invalid("插入值无效"))?;
         let mut columns=vec![];let mut params=vec![];
         for(name,value)in values{let metadata=description["columns"].as_array().unwrap().iter().find(|c|c["name"]==name.as_str()).ok_or_else(||DriverError::invalid("未知列"))?;
             if metadata["generated"].is_string(){return Err(DriverError::invalid("不能写入生成列"));}columns.push(n::quote(name,true));params.push(n::cell_param(value)?);
         }
         let sql=format!("INSERT INTO {} ({}) VALUES ({})",n::qualified(id,true)?,columns.join(","),vec!["?";params.len()].join(","));self.begin()?;
         let affected=self.execute(&sql,&params)?;let last_id=self.conn.last_insert_id();let mut key_values=serde_json::Map::new();
-        for key in description["primaryKey"].as_array().unwrap(){let name=key.as_str().unwrap();if let Some(value)=values.get(name){key_values.insert(name.into(),value.clone());}else if last_id>0&&description["columns"].as_array().unwrap().iter().any(|c|c["name"]==name&&c["autoIncrement"].as_bool()==Some(true)){key_values.insert(name.into(),if last_id>9_007_199_254_740_991{n::text_cell(&last_id.to_string(),true)}else{json!({"kind":"number","value":last_id})});}}
+        let identifier=description.get("rowIdentifierColumns").and_then(Value::as_array).or_else(||description.get("primaryKey").and_then(Value::as_array)).cloned().unwrap_or_default();
+        for key in &identifier{let name=key.as_str().ok_or_else(||DriverError::invalid("唯一行标识列无效"))?;if let Some(value)=values.get(name){key_values.insert(name.into(),value.clone());}else if last_id>0&&description["columns"].as_array().unwrap().iter().any(|c|c["name"]==name&&c["autoIncrement"].as_bool()==Some(true)){key_values.insert(name.into(),if last_id>9_007_199_254_740_991{n::text_cell(&last_id.to_string(),true)}else{json!({"kind":"number","value":last_id})});}}
         self.pending+=affected;Ok(json!({"affected":affected,"keyValues":key_values}))
     }
-    fn keys(&mut self,id:&str,input:&Value)->DriverResult<(String,Vec<Value>)>{
-        if !id.starts_with("table:"){return Err(DriverError::unsupported("视图不能执行主键编辑"));}
-        Self::key_predicate(&self.describe(id)?, input)
-    }
     fn key_predicate(desc: &Value, input: &Value) -> DriverResult<(String, Vec<Value>)> {
-        let keys=desc["primaryKey"].as_array().unwrap();
-        if keys.is_empty(){return Err(DriverError::unsupported("表缺少主键，禁止按行编辑"));}let supplied=input.as_object().ok_or_else(||DriverError::invalid("缺少主键值"))?;
-        if supplied.len()!=keys.len(){return Err(DriverError::invalid("必须提供全部且仅有主键列"));}
+        let keys=desc.get("rowIdentifierColumns").and_then(Value::as_array)
+            .or_else(||desc.get("primaryKey").and_then(Value::as_array))
+            .ok_or_else(||DriverError::unsupported("表缺少可靠唯一行标识，禁止按行编辑"))?;
+        if keys.is_empty(){return Err(DriverError::unsupported("表缺少可靠唯一行标识，禁止按行编辑"));}let supplied=input.as_object().ok_or_else(||DriverError::invalid("缺少唯一行标识值"))?;
+        if supplied.len()!=keys.len(){return Err(DriverError::invalid("必须提供全部且仅有唯一行标识列"));}
         let mut clauses=vec![];let mut values=vec![];
-        for key in keys{let name=key.as_str().unwrap();let val=n::cell_param(supplied.get(name).ok_or_else(||DriverError::invalid("缺少主键值"))?)?;if val.is_null(){return Err(DriverError::invalid("主键不能为NULL"));}values.push(val);clauses.push(format!("{}=?",n::quote(name,true)));}
+        for key in keys{let name=key.as_str().ok_or_else(||DriverError::invalid("唯一行标识列无效"))?;let val=n::cell_param(supplied.get(name).ok_or_else(||DriverError::invalid("缺少唯一行标识值"))?)?;if val.is_null(){return Err(DriverError::invalid("唯一行标识不能为NULL"));}values.push(val);clauses.push(format!("{}=?",n::quote(name,true)));}
         Ok((clauses.join(" AND "),values))
     }
     fn prepare_update(target: &str, item: &Value, description: &Value) -> DriverResult<(String, Vec<Value>)> {
@@ -565,7 +642,7 @@ impl MysqlDriver {
     fn plan_updates(&mut self, id: &str, target: &str, rows: &[Value])
         -> DriverResult<Vec<(String, Vec<Value>)>>
     {
-        let description = self.describe(id)?;
+        let description = self.describe(id)?;metadata_incomplete(&description)?;
         rows.iter().map(|row| Self::prepare_update(target, row, &description)).collect()
     }
     fn update_plan_fingerprint(plan: &[(String, Vec<Value>)]) -> DriverResult<String> {
@@ -585,6 +662,12 @@ impl MysqlDriver {
         self.require_transactional_table(id)?;
         let target=n::qualified(id,true)?;let mut outcomes=vec![];let mut total=0;
         let rows=input.as_array().ok_or_else(||DriverError::invalid("需要行数组"))?;
+        // Load and validate the complete description before opening the transaction or
+        // preparing any UPDATE/DELETE. This gate must cover both the fingerprinted
+        // preview path and the direct apply/delete paths; otherwise a failed metadata
+        // query can be mistaken for an empty key/index section and still execute a write.
+        let description=self.describe(id)?;
+        metadata_incomplete(&description)?;
         let mut confirmed = if let Some(expected) = expected {
             let fingerprint = expected.as_str().filter(|_| method == "applyEdits")
                 .ok_or_else(|| DriverError::invalid("更新计划标识无效"))?;
@@ -604,9 +687,9 @@ impl MysqlDriver {
             let prepared = if let Some(confirmed) = &mut confirmed {
                 Ok(confirmed.next().expect("one confirmed update per input row"))
             } else if method == "applyEdits" {
-                self.describe(id).and_then(|description| Self::prepare_update(&target, item, &description))
+                Self::prepare_update(&target, item, &description)
             } else {
-                self.keys(id, item).map(|(predicate, values)| (format!("DELETE FROM {target} WHERE {predicate}"), values))
+                Self::key_predicate(&description, item).map(|(predicate, values)| (format!("DELETE FROM {target} WHERE {predicate}"), values))
             };
             let(sql,values)=match prepared{
                 Ok(prepared)=>prepared,
@@ -622,7 +705,7 @@ impl MysqlDriver {
                 Err(error)if !self.active=>return Err(error),
                 result=>{
                     self.execute("ROLLBACK TO SAVEPOINT dbstudio_edit",&[])?;self.execute("RELEASE SAVEPOINT dbstudio_edit",&[])?;
-                    let message=match result{Err(error)=>error.message,_=>"主键编辑影响多行，已回滚该行".into()};
+                    let message=match result{Err(error)=>error.message,_=>"唯一行标识编辑影响多行，已回滚该行".into()};
                     outcomes.push(row_outcome(index,0,Some(message),&sql));
                 }
             }
@@ -635,6 +718,48 @@ impl MysqlDriver {
 mod tests{
     use super::*;
     fn address(value:&str)->SocketAddr{value.parse().unwrap()}
+    #[test]
+    fn incomplete_metadata_is_not_accepted_for_write_plans(){
+        let description=json!({"columns":[],"metadataStatus":"incomplete","metadataErrors":{"missingSections":["indexes"]}});
+        let error=metadata_incomplete(&description).unwrap_err();
+        assert_eq!(error.code,"metadata-incomplete");
+    }
+
+    #[test]
+    fn complete_metadata_allows_write_plan_preflight(){
+        assert!(metadata_incomplete(&json!({"metadataStatus":"complete"})).is_ok());
+    }
+    #[test]
+    fn row_identifier_prefers_primary_and_rejects_unsafe_unique_candidates(){
+        let columns=json!([
+            {"name":"id","nullable":false},
+            {"name":"email","nullable":false},
+            {"name":"optional","nullable":true},
+        ]);
+        let primary=vec!["id".to_owned()];
+        let candidates=vec![
+            ("uq_optional".to_owned(),vec!["optional".to_owned()],false,false),
+            ("uq_prefix".to_owned(),vec!["email".to_owned()],true,false),
+            ("uq_expression".to_owned(),Vec::new(),false,true),
+            ("uq_email".to_owned(),vec!["email".to_owned()],false,false),
+        ];
+        assert_eq!(choose_row_identifier(columns.as_array().unwrap(),&primary,&candidates),Some(vec!["id".to_owned()]));
+        assert_eq!(choose_row_identifier(columns.as_array().unwrap(),&[],&candidates),Some(vec!["email".to_owned()]));
+        let only_unsafe=candidates[..3].to_vec();
+        assert_eq!(choose_row_identifier(columns.as_array().unwrap(),&[],&only_unsafe),None);
+    }
+    #[test]
+    fn key_predicate_uses_non_primary_row_identifier_and_keeps_legacy_fallback(){
+        let description=json!({"primaryKey":[],"rowIdentifierColumns":["tenant","code"]});
+        let (predicate,values)=MysqlDriver::key_predicate(&description,&json!({
+            "tenant":{"kind":"number","value":7},"code":{"kind":"text","text":"A-1"}
+        })).unwrap();
+        assert_eq!(predicate,"`tenant`=? AND `code`=?");
+        assert_eq!(values,vec![json!(7),json!("A-1")]);
+        let legacy=json!({"primaryKey":["id"]});
+        assert!(MysqlDriver::key_predicate(&legacy,&json!({"id":{"kind":"number","value":1}})).is_ok());
+        assert_eq!(MysqlDriver::key_predicate(&description,&json!({"tenant":{"kind":"null"},"code":{"kind":"text","text":"A-1"}})).unwrap_err().code,"invalid-argument");
+    }
     #[test]
     fn page_columns_maps_declared_types_to_display_kinds(){
         use mysql::consts::ColumnType;
@@ -835,7 +960,7 @@ mod tests{
         let outcomes=vec![
             row_outcome(0,1,None,"UPDATE `s`.`t` SET `a`=? WHERE `id`=?"),
             row_outcome(1,0,Some("未知列".into()),""),
-            row_outcome(2,0,Some("主键编辑影响多行，已回滚该行".into()),"DELETE FROM `s`.`t` WHERE `id`=?"),
+            row_outcome(2,0,Some("唯一行标识编辑影响多行，已回滚该行".into()),"DELETE FROM `s`.`t` WHERE `id`=?"),
         ];
         let result=edit_result(1,outcomes,true);
         assert_eq!(result["affected"],1);
@@ -848,7 +973,7 @@ mod tests{
         assert_eq!(outcomes[1]["index"],1);
         assert_eq!(outcomes[1]["affected"],0);
         assert_eq!(outcomes[1]["error"],"未知列");
-        assert_eq!(outcomes[2]["error"],"主键编辑影响多行，已回滚该行");
+        assert_eq!(outcomes[2]["error"],"唯一行标识编辑影响多行，已回滚该行");
         let clean=edit_result(2,vec![row_outcome(0,2,None,"DELETE FROM `s`.`t` WHERE `id`=?")],false);
         assert_eq!(clean["ok"],true);
         assert_eq!(clean["affected"],2);

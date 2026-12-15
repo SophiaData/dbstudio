@@ -19,7 +19,7 @@ Application::close(&self) -> Result<(), AppError>
 
 `open` 不发现或读取旧目录；宿主通过 `open_with_legacy` 显式提供旧目录。核心读已知 schemaVersion=1 的 connections.json，只把非机密配置导入独立 connections-v2.json。旧 connections.json、secrets.json、sql-history.json 和 saved-sql.json 均不覆盖、不移动、不删除。旧 secrets.json 只检查存在性，不读取密文；Electron safeStorage 密文无法跨框架解开。相关连接在 migrationStatus 与 summary warnings 中明确要求重新录入，不能静默认为没有密码。
 
-`migrationStatus` 返回 `{ legacyConfigImported, legacySecretsRequireReentry, legacySqlHistoryImported, legacySavedSqlImported, warnings }`。无旧数据时为 false/false/空列表。重新录入凭据成功后清除该连接的重录标记。
+`migrationStatus` 返回 `{ legacyConfigImported, legacySecretsRequireReentry, legacySqlHistoryImported, legacySavedSqlImported, pendingCredentialCleanupCount, warnings }`。无旧数据且没有待清理 key 时，布尔字段为 `false`、计数为 `0`、警告为空列表。重新录入凭据成功后清除该连接的重录标记；暂存凭据清理失败时，核心会通过独立的小型清理清单在启动和状态查询时重试。
 
 新凭据只进入 SecretStore；JSON 只保存独立随机 key。临时密码只保留内存，关闭应用即清除。凭据更新采用新 key 暂存、配置原子提交后回收旧 key；配置提交失败保留旧配置和旧 key。连接删除先提交配置，再清理旧 key；清理失败明确报告连接已移除而凭据清理未完成。
 

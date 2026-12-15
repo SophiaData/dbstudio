@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
-import type { ImportPreview, ImportProgress, TransferFormat, TransferProgress } from '../../../../src/core/transfer'
+import { ROUNDTRIP_CSV_NULL_TEXT, type ImportPreview, type ImportProgress, type TransferFormat, type TransferProgress } from '../../../../src/core/transfer'
 import { backend, chooseExportFile, errorText } from '../backend'
 import { connectionNode, type ResultTab, type Workbench } from '../workbench'
 import { materializeQuery } from '../sql-editor-model'
@@ -11,7 +11,7 @@ const path = ref('')
 const format = ref<TransferFormat>('csv')
 const sourceMode = ref<'table' | 'query'>(props.tab.table ? 'table' : 'query')
 const delimiter = ref(',')
-const nullText = ref('\\N')
+const nullText = ref(ROUNDTRIP_CSV_NULL_TEXT)
 const hasHeader = ref(true)
 const batchSize = ref(200)
 const preview = ref<ImportPreview | null>(null)
@@ -20,6 +20,7 @@ const progress = ref<ImportProgress | TransferProgress | null>(null)
 const busy = ref(false)
 const running = ref(false)
 const error = ref('')
+const cleanupWarning = ref('')
 let mounted = true
 let timer: ReturnType<typeof setTimeout> | undefined
 let ownsLock = false
@@ -63,16 +64,29 @@ async function monitorTask() {
       const result = props.mode === 'import' ? await backend.waitImport(progress.value.taskId) : await backend.waitTransfer(progress.value.taskId)
       running.value = false
       releaseTask()
-      if (result.status === 'failed') error.value = result.message ?? '任务失败'
-      if (props.mode === 'import') { await props.workbench.readTransaction(props.tab.connectionId); await props.workbench.reloadTab(props.tab, false) }
-      props.workbench.setStatus(`${props.mode === 'import' ? '导入' : '导出'}任务${result.status === 'completed' ? '已完成' : result.status === 'cancelled' ? '已取消' : '失败'}`, result.status === 'failed')
+      cleanupWarning.value = 'cleanupWarning' in result ? result.cleanupWarning ?? '' : ''
+      const taskFailure = result.status === 'failed' ? result.message ?? '任务失败' : ''
+      if (taskFailure) error.value = taskFailure
+      let refreshFailure = ''
+      if (props.mode === 'import') {
+        try {
+          await props.workbench.readTransaction(props.tab.connectionId)
+          await props.workbench.reloadTab(props.tab, false)
+        } catch (cause) {
+          refreshFailure = errorText(cause)
+          error.value = [taskFailure, `导入后刷新失败：${refreshFailure}`].filter(Boolean).join('；')
+        }
+      }
+      const label = `${props.mode === 'import' ? '导入' : '导出'}任务${result.status === 'completed' ? '已完成' : result.status === 'cancelled' ? '已取消' : '失败'}`
+      const statusMessage = `${label}${cleanupWarning.value ? '（有清理警告）' : ''}${refreshFailure ? `；刷新失败：${refreshFailure}` : ''}`
+      props.workbench.setStatus(statusMessage, result.status === 'failed' || !!refreshFailure)
     }
   } catch (cause) { error.value = errorText(cause) }
   finally { busy.value = false }
 }
 async function start() {
   if (running.value || busy.value) return
-  busy.value = true; error.value = ''
+  busy.value = true; error.value = ''; cleanupWarning.value = ''
   const id = props.tab.connectionId
   try {
     if (!path.value) throw new Error('请先选择文件')
@@ -102,7 +116,7 @@ async function start() {
       }
       progress.value = await backend.startTransfer({
         source: sourceMode.value === 'table' && props.tab.table ? { nodeId: props.tab.table.id } : { nodeId: connectionNode(id), sql: exportSql, connectionId: id },
-        format: format.value, destinationPath: path.value, options: { batchSize: batchSize.value, includeHeader: hasHeader.value }
+        format: format.value, destinationPath: path.value, options: { batchSize: batchSize.value, includeHeader: hasHeader.value, ...(format.value === 'csv' ? { nullText: ROUNDTRIP_CSV_NULL_TEXT } : {}) }
       })
     }
     running.value = true
@@ -128,7 +142,7 @@ onBeforeUnmount(() => { mounted = false; if (timer) clearTimeout(timer) })
 
 <template>
   <div class="modal-backdrop"><section class="modal transfer-dialog" role="dialog" aria-modal="true" :aria-label="mode === 'import' ? 'CSV 导入' : '流式导出'"><h2>{{ mode === 'import' ? `CSV 导入 · ${tab.title}` : `流式导出 · ${tab.title}` }}</h2>
-    <p v-if="mode === 'export'" class="muted">原生后端分页读取完整来源；并发写入可能造成跨页变化（live-paged），导出不是时间点快照。</p>
+    <p v-if="mode === 'export'" class="muted">原生后端分页读取完整来源；并发写入可能造成跨页变化（live-paged），导出不是时间点快照。CSV 使用未加引号的 <code>{{ ROUNDTRIP_CSV_NULL_TEXT }}</code> 表示 NULL、<code>""</code> 表示空字符串。</p>
     <div class="field"><span>{{ mode === 'import' ? 'CSV 源文件' : '目标文件' }}</span><div class="file-choice"><input :value="path" readonly :aria-label="mode === 'import' ? 'CSV 源文件' : '目标文件'" /><button :disabled="busy || running" @click="selectFile">选择…</button></div></div>
     <label v-if="mode === 'export'" class="field"><span>导出来源</span><select v-model="sourceMode" :disabled="busy || running" @change="format === 'sql-insert' && sourceMode === 'query' && (format = 'csv', path = '')"><option v-if="tab.table" value="table">完整表/视图（不含当前筛选）</option><option value="query">当前查询（含筛选、排序）{{ tab.parameters.length ? ' · 参数已安全内联' : '' }}</option></select></label>
     <label v-if="mode === 'export'" class="field"><span>格式</span><select v-model="format" :disabled="busy || running" @change="path = ''"><option value="csv">CSV</option><option value="jsonl">JSONL</option><option value="json">JSON</option><option value="sql-insert" :disabled="tab.table?.kind !== 'table' || sourceMode !== 'table'">SQL INSERT</option></select></label>
@@ -137,7 +151,7 @@ onBeforeUnmount(() => { mounted = false; if (timer) clearTimeout(timer) })
     <label class="field"><span>每批行数</span><input v-model.number="batchSize" type="number" min="1" max="1000" :disabled="busy || running" /></label>
     <button v-if="mode === 'import'" :disabled="busy || running || !path" @click="loadPreview">读取有界预览</button>
     <div v-if="preview" class="import-preview"><p>{{ preview.totalRows }} 行{{ preview.truncated ? ' · 预览已截断' : '' }} · {{ preview.errorCount }} 个解析错误</p><div class="preview-scroll"><table class="data-table"><thead><tr><th v-for="column in preview.columns" :key="column.index">{{ column.name }}<select v-model="mapping[column.index - 1]" :disabled="running" :aria-label="`${column.name} 目标列`"><option value="" disabled>选择目标列</option><option v-for="target in writableColumns" :key="target.name" :value="target.name">{{ target.name }}</option></select></th></tr></thead><tbody><tr v-for="row in preview.sampleRows" :key="row.row"><td v-for="(cell, index) in row.values" :key="index">{{ cell.kind === 'null' ? 'NULL' : cell.text }}</td></tr></tbody></table></div><p v-for="(issue, index) in preview.errors.slice(0, 5)" :key="index" class="is-error">{{ issue.message }}</p></div>
-    <p v-if="progress" role="status">任务 {{ progress.status }} · {{ 'rowsImported' in progress ? progress.rowsImported : progress.rowsRead }} 行{{ 'bytesWritten' in progress ? ` · ${progress.bytesWritten} bytes` : '' }}</p><p v-if="error" class="is-error" role="alert">{{ error }}</p>
+    <p v-if="progress" role="status">任务 {{ progress.status }} · {{ 'rowsImported' in progress ? progress.rowsImported : progress.rowsRead }} 行{{ 'bytesWritten' in progress ? ` · ${progress.bytesWritten} bytes` : '' }}</p><p v-if="cleanupWarning" class="warning" role="status">清理警告：{{ cleanupWarning }}</p><p v-if="error" class="is-error" role="alert">{{ error }}</p>
     <div class="modal-actions"><button v-if="running && !busy" @click="monitorTask">重新获取进度</button><button v-if="running" :disabled="progress?.status === 'committing'" @click="cancel">取消任务</button><span class="spacer" /><button :disabled="busy || running" @click="emit('close')">关闭</button><button class="primary" :disabled="busy || running || !path || (mode === 'import' && (!preview || !!preview.errorCount))" @click="start">{{ running ? '任务进行中…' : mode === 'import' ? '开始导入' : '开始导出' }}</button></div>
   </section></div>
 </template>

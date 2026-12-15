@@ -68,7 +68,7 @@ P0 表格表示对数据/事务有影响的优先调查项；没有用条件 moc
 | 事务 active/pending | 部分，有正确性风险 | 仅本地变量；[core Session](../../../crates/dbstudio-core/src/session.rs#L31)转发 driver 结果而不修正状态。frontend 失败后查询 transactionState 的现有修复无法让后端陈旧缓存变真实 |
 | 重复键/SQL 错误 | 部分 | [error](../../../crates/dbstudio-drivers/src/mysql.rs#L9)保留安全 SQLSTATE 和数字码文本，1317 映射 cancelled；缺 typed deadlock/timeout/statement-failed/transaction-ended/outcome-unknown 分类，warning/count 不展示 |
 | COMMIT / ROLLBACK | 部分 | [commit dispatch](../../../crates/dbstudio-drivers/src/mysql.rs#L335)仅执行成功才清 active/pending；遇连接断开或提交回包丢失不会清缓存，但此时结果可能未知，不能宣称一定回滚。空事务 COMMIT 的 OK 也不能证明此前 pending 数据确实提交 |
-| 网格主键 CRUD | 源码已实现，受限 | [insert/key/edit](../../../crates/dbstudio-drivers/src/mysql.rs#L217)绑定值、完整且仅有主键定位；insert 返回用户主键或 last_insert_id；update/delete 每行 savepoint。无主键表不做网格更新/删除，无唯一键替代；无乐观并发版本检查 |
+| 网格唯一行标识 CRUD | 源码已实现，受限 | [insert/key/edit](../../../crates/dbstudio-drivers/src/mysql.rs#L564)绑定值、完整且仅有可靠唯一行标识定位；主键优先，无主键时选择所有列 NOT NULL、非前缀、非表达式的 UNIQUE 索引；insert 仍返回真正主键或 last_insert_id；update/delete 每行 savepoint。无安全唯一键表不做网格更新/删除；无乐观并发版本检查 |
 | 非事务引擎 | 明确限制 | [require_transactional_table](../../../crates/dbstudio-drivers/src/mysql.rs#L188)仅 InnoDB 网格 CRUD/原子导入；MyISAM 显式拒绝。手写普通 SQL 并未使用同一 engine guard，不能对任意原始 DML 承诺回滚所有更改 |
 | 查询/参数/批量脚本 | 部分 | driver 单条 SQL 与匿名 ? 参数；批量切分属于外层 API/UI。多结果集、session/user variables、CALL 输出参数、完整 MySQL 客户端 DELIMITER 管理语义不在当前协议内，不能把普通 SELECT 成功当完整工作台支持 |
 | 结果读取命令 | 明确缺口 | SHOW / DESCRIBE / EXPLAIN 的 SELECT-only 门槛；CALL 即使被服务器执行也没有多结果集协议和“只执行一次”的存储策略，不能为翻页而重放 procedure |

@@ -116,6 +116,10 @@ export interface TransferProgress {
   readonly batches: number
   /** 失败/取消原因；其它状态为 undefined。 */
   readonly message?: string
+  /** 任务自有 partial 的清理结果。 */
+  readonly partialCleanup?: 'not-created' | 'removed' | 'retained'
+  /** 仅当 partial 无法安全清理时提供窄范围告警。 */
+  readonly cleanupWarning?: string
   /** 目标文件路径（任务创建时确定，便于 UI 显示进度时告知写到哪里）。 */
   readonly destinationPath: string
   /** 一致性语义，恒为 'live-paged'（见文件头说明）。 */
@@ -144,11 +148,11 @@ export interface TransferOptions {
   /** CSV / JSONL / JSON 是否写表头。默认 true。 */
   readonly includeHeader?: boolean
   /**
-   * NULL 的文本表示。默认 `''`（CSV 语义）。
+   * NULL 的文本表示。未提供时底层任务 API 默认使用 `''`；桌面端导出向导
+   * 会显式传入 `\N`，以区分 NULL、空字符串和字面量 `\N`。
    *
-   * 显式拒绝空字符串之外还需要谨慎的取值：写入 SQL INSERT 时，
-   * NULL 必须写成 `NULL` 关键字而不是任何文本，所以 `nullText` **只影响
-   * CSV / JSONL / JSON**；`sql-insert` 恒用 `NULL`。
+   * 写入 SQL INSERT 或 JSON / JSONL 时，NULL 必须保留为原生 NULL，不能替换成文本，
+   * 所以 `nullText` **只影响 CSV**；`sql-insert` 恒用 `NULL`，JSON / JSONL 恒用 JSON `null`。
    */
   readonly nullText?: string
   /** 每批行数。默认 200，上限 1000（与 adapter 的页大小上限一致）。 */
@@ -204,6 +208,8 @@ export interface TransferResult {
   readonly destinationPath: string
   /** 成功时的最终路径；失败/取消为 undefined。 */
   readonly committedPath?: string
+  readonly partialCleanup?: 'not-created' | 'removed' | 'retained'
+  readonly cleanupWarning?: string
   readonly message?: string
 }
 
@@ -446,9 +452,12 @@ export function findTruncatedCell(
   return null
 }
 
-/** CSV 字段转义（RFC 4180）：含 `,` `"` CR LF 的字段整体加双引号，内部双引号翻倍。 */
-export function csvEscapeField(value: string): string {
-  if (/[",\r\n]/.test(value)) {
+/** UI 交换导出使用的非空 NULL 标记；未加引号的该文本才表示 NULL。 */
+export const ROUNDTRIP_CSV_NULL_TEXT = '\\N'
+
+/** CSV 字段转义（RFC 4180）：含 `,` `"` CR LF 或需保留空值语义时整体加双引号。 */
+export function csvEscapeField(value: string, force = false): string {
+  if (force || /[",\r\n]/.test(value)) {
     return `"${value.replace(/"/g, '""')}"`
   }
   return value

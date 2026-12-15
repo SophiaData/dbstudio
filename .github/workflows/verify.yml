@@ -17,7 +17,8 @@ permissions:
 
 concurrency:
   group: verify-${{ github.ref }}
-  cancel-in-progress: false
+  # A newer PR commit supersedes an older verification run; keep main pushes intact.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
@@ -49,6 +50,8 @@ jobs:
           -shellcheck= -pyflakes=
           .github/workflows/verify.yml
           .github/workflows/native-verify.yml
+          .github/workflows/release.yml
+          .github/workflows/macos-installed-candidate.yml
           .github/workflows/windows-mysql-acceptance.yml
           .github/workflows/windows-installed-candidate.yml
       - name: Select checks from the complete Git diff
@@ -167,6 +170,10 @@ jobs:
           needs.changes.outputs.native == 'true' &&
           needs.node.result == 'success' && needs.frontend.result == 'success' }}
     uses: ./.github/workflows/native-verify.yml
+    with:
+      # The current PR arm64 runner pool is capacity constrained; use Intel for
+      # PRs while retaining the complete desktop evidence on main pushes.
+      macos_runner: ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-15' }}
 
   windows:
     name: Windows WebView checks

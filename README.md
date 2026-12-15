@@ -396,34 +396,40 @@ commitTransaction → 落库
 
 ---
 
-## SSL：为什么不能把 sslmode 直接丢给 pg
+## SSL：PostgreSQL TLS policy 必须显式且诚实
 
-`sslmode` 的取值沿用 libpq 的名字，但 **`pg`（node-postgres）的实现与 libpq 不等价**。
-这三点是实测得出的（PG 17 + pg 8.23），不是文档推测：
+PostgreSQL 的 `sslmode` 只接受不会静默改成另一种传输安全级别的选项：
 
-| 模式 | libpq 的语义 | `pg` 直接传时的实际行为 |
-|---|---|---|
-| `require` | 只要求加密，**不校验证书** | `ssl: true` 会校验证书 → 自签库直接连不上 |
-| `prefer` | 先试 SSL，服务端不支持就**回退明文** | 不回退，直接抛 `does not support SSL` |
-| `verify-ca` | 校验证书链，不校验主机名 | 需显式覆盖 `checkServerIdentity` 才不会误查主机名 |
+| 模式 | 语义 | 证书链 | 主机名 | plaintext fallback |
+|---|---|---|---|---|
+| `disable` | 明文连接 | 不验证 | 不验证 | 不适用 |
+| `require` | 要求 TLS 加密 | **不验证** | **不验证** | **禁止** |
+| `verify-ca` | 要求 TLS 加密 | 验证（使用 `sslrootcert`） | 不验证 | **禁止** |
+| `verify-full` | 要求 TLS 加密 | 验证（使用 `sslrootcert`） | 验证连接主机名 | **禁止** |
 
-所以映射由 `src/drivers/postgresql/ssl.ts` 显式实现，回退逻辑也在那一层。
-两条刻意的保守选择：
+`allow` / `prefer` 可能在服务端不支持 TLS 时回退到明文。原生驱动不接受这两个
+模式：UI schema 不展示，绕过 UI 传入时返回 `unsupported`，不会把安全意图悄悄降级。
+PostgreSQL 默认值也改为 `require`，避免“未配置”变成隐含的 plaintext fallback。
 
-- **`prefer` 只在"服务端不支持 SSL"时回退**；若 TLS 握手成功但认证失败，
-  直接抛该错误——再试明文不会有不同结果，只会用第二个更难懂的错误盖掉真正原因。
-- **全部失败时抛第一个错误**，因为第一个尝试才对应你显式选的策略。
+PostgreSQL 的 `sslrootcert` 是显式 trust boundary：选择 `verify-ca` / `verify-full` 时必须提供可读的
+PEM CA 文件，且禁用系统内置根证书，避免一个不相关的系统/公共 CA 让连接被误认为由该
+文件验证。`require` 若同时传入 `sslrootcert` 会明确拒绝，因为它不验证证书，不能把
+这种配置伪装成已验证连接。没有提供 `sslrootcert` 的 verify 模式也会在建立网络连接前
+明确失败，而不会退回系统根或不验证模式。
 
-取消查询**复用同一套 SSL 策略**：它要另开一条连接发 `pg_cancel_backend`，
-若那条连接忘了带 SSL，会被 `pg_hba` 拒绝，表现为"取消按钮点了没反应"——
-而这个 bug 只会在远端 SSL 库上出现，本机永远复现不了。
+MySQL / MariaDB 的 `sslrootcert` 目前由锁定的 `mysql` crate 通过 `native-tls` 加入默认
+根证书集合；该 API 没有提供 PostgreSQL connector 同等的 `disable_built_in_roots` 控制。
+因此 MySQL 的自定义 CA 与系统 roots 是 union，不能宣称自定义 CA 会隔离系统 trust store；
+这项差异是当前明确的支持边界。
+
+取消查询**复用同一套 SSL policy**：它要另开一条连接发取消请求；若那条连接忘了带 SSL，
+会被 `pg_hba` 拒绝，表现为“取消按钮点了没反应”。
 
 ## SSH 隧道：主机指纹不做 TOFU
 
-跳板机后面的自建库只能经 SSH 到达。实现放在驱动宿主进程内
-（`src/drivers/postgresql/ssh-tunnel.ts`），隧道生命周期与数据库连接一致；
-同一会话内的 SSL 回退与取消查询会在一条 SSH 连接上另开 channel，
-断开或重连时重新建立隧道。
+跳板机后面的自建库只能经 SSH 到达。实现放在 Rust native driver
+（`crates/dbstudio-drivers/src/tunnel.rs`），隧道生命周期与数据库连接一致；
+TLS policy 会在隧道建立前完成校验，断开或重连时重新建立隧道。
 
 安全上的关键选择是**首次连接不静默信任**：
 
@@ -433,28 +439,26 @@ commitTransaction → 落库
    写回 `sshHostKeySha256` 并自动重试；已保存指纹不一致时同时展示期望值与
    实际值，并明确警告“可能是中间人攻击，或跳板机重装过”；
 3. 私钥只读文件路径，私钥口令/SSH 登录口令/数据库口令分别存放，
-   不会拼成一个字符串，也不会进入 `connections.json`。
+   不会拼成一个字符串，也不会进入 `connections-v2.json` 或 OS SecretStore 以外的应用文件。
 
-`testConnection` 还会返回 `checks` 分段结果（配置解析、SSH 握手、主机指纹、
-SSH 认证、SSH 转发、数据库连接、服务端查询），失败时 UI 能直接指出停在哪一步。
+`testConnection` 会建立真实连接后关闭，并返回成功/失败与耗时；失败信息经过 native core 的安全映射。
+SSH 主机指纹缺失或不匹配、TLS/CA 校验失败和凭据问题都会 fail closed，不会伪装成连通。
 
-实测踩到的一个协议坑：`pg` 把 `stream` 当 `net.Socket` 用，会调
-`setNoDelay` / `setKeepAlive` / `connect`，而 ssh2 的 channel 是普通
-`Duplex`。所以中间需要一层最小适配，否则会在建连阶段报
-`this.stream.setNoDelay is not a function`。
+native SSH forwarding 由 `crates/dbstudio-drivers/src/tunnel.rs` 负责；它使用有界缓冲、反压和
+half-close，避免慢速对端导致无界内存增长。
 
 ## 持久化：配置与凭据分两条通道
 
 ```
-connections.json   ← 配置（id/name/dialect/options），无任何密码
-secrets.json       ← 凭据（base64 密文），单独文件
+connections-v2.json ← 配置（id/name/dialect/options），无任何密码
+OS SecretStore     ← 凭据，由系统凭据库管理，不写入应用自管文件
 ```
 
-- **加密用 Electron `safeStorage`**（OS 级钥匙串），不是自研加密
-- 系统不支持安全存储时**拒绝保存密码**，而不是退化成明文
-- 于是出现第三种状态：配置存了、密码没存 → 用 `secretStored: false` 让 UI 明确提示
-- **原子写**（临时文件 + rename），避免写一半断电
-- **坏文件不删**，改名 `.corrupt-<时间戳>` 备份——用户配置可能还能手工救回
+- 原生 Tauri/Rust 使用 OS SecretStore，不使用 Electron `safeStorage` 或应用自管加密文件回退
+- 系统不支持安全存储或写入失败时，连接标记为 `memory-only`，只保留在当前进程，不能成为重启可见配置
+- 删除/更新旧凭据清理失败时保留 `cleanup-pending` marker，UI 明确显示警告，后续可重试
+- **原子写**（临时文件 + rename），避免写一半断电；临时文件权限为 `0600`
+- **坏文件不删**，原文件保持保留，拒绝不安全的符号链接、非普通文件或超大 JSON
 - **载入不等于连接**：启动只载配置，不挨个连库（否则启动慢且可能弹一堆错误）
 
 ---
@@ -465,12 +469,13 @@ secrets.json       ← 凭据（base64 密文），单独文件
 这里的策略是**不猜、不覆盖**：
 
 - **同版本配置**：正常加载。
-- **未知版本**（来自更旧或更新的版本）、**结构损坏**、**JSON 坏**：把原文件**改名备份**成
-  `connections.json.corrupt-<时间戳>`，本次降级为空清单，并在日志里说明原因。
-  **绝不删除、绝不覆盖**——用户至少能手工把老文件捞回来。
-- **一条坏记录不影响整表**：逐条校验，坏的那条丢弃，好的照常加载。
-- **配置与密码分通道**：系统不支持安全存储时，配置照常读，只是密码读不到（返回"未保存"），
-  而不是整个连接列表崩掉。
+- **未知版本**（来自更旧或更新的版本）、**结构损坏**、**JSON 坏**：拒绝加载并保留原文件，
+  不删除、不覆盖，避免用户配置丢失。
+- **不安全的文件边界**：符号链接、非普通文件、超大 JSON 或未知字段会被拒绝，原文件保持保留。
+- **配置与密码分通道**：旧 Electron 配置只读迁移非机密字段；旧 `secrets.json` 只检查存在性，
+  不读取或尝试解密。旧凭据必须重新录入；新凭据使用 OS SecretStore。
+- **memory-only 连接**：安全存储写入失败时当前进程仍可使用，但不会写入 `connections-v2.json`，
+  应用重启后不会恢复。
 
 打包产物的冒烟测试还会验证一条更贴近用户的路径：**启动 → 建连接 → 查询 → 编辑连接名 →
 退出 → 重新启动 → 连接配置（含改名）恢复**。（`test:upgrade-compat` 在 Node 层覆盖上述

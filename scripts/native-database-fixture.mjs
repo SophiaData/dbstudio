@@ -1,16 +1,35 @@
 // Dedicated local database fixtures for native Rust tests. No application/Node backend.
 import assert from 'node:assert/strict'
-import { randomBytes, randomUUID } from 'node:crypto'
-import { execFileSync, spawn } from 'node:child_process'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { spawn } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { assertNativeTestsExecuted } from './native-test-output.mjs'
+import { assertManagementTestsExecuted, assertNativeTestsExecuted, createCargoOutputCapture } from './native-test-output.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const args = process.argv.slice(2)
+assert.ok(args.length === 0 || (args.length === 1 && args[0] === '--prepare-only'),
+  '仅支持可选的 --prepare-only')
+const prepareOnly = args[0] === '--prepare-only'
 const runId = randomUUID().replaceAll('-', '').slice(0, 16)
-const evidence = join(root, 'backups', `native-database-${runId}`)
+const digest = (value) => createHash('sha256').update(value).digest('hex').slice(0, 16)
+const runEvidence = Object.freeze({
+  fixtureId: digest(runId),
+  githubRun: digest(/^\d{1,32}$/.test(process.env.GITHUB_RUN_ID ?? '') ? process.env.GITHUB_RUN_ID : 'absent'),
+  githubAttempt: digest(/^\d{1,32}$/.test(process.env.GITHUB_RUN_ATTEMPT ?? '') ? process.env.GITHUB_RUN_ATTEMPT : 'absent')
+})
+const evidence = join(process.env.RUNNER_TEMP ?? join(root, 'backups'), `native-database-${runId}`)
+if (!prepareOnly && process.env.GITHUB_ACTIONS !== 'true') {
+  console.error(JSON.stringify({ suite: 'native-database-fixture', status: 'blocked', count: 0, errorCode: 'CI_ONLY_LIVE_FIXTURE' }))
+  process.exit(1)
+}
+if (prepareOnly) {
+  console.log(JSON.stringify({ suite: 'native-database-fixture', status: 'prepared', count: 0, errorCode: null }))
+  process.exit(0)
+}
 mkdirSync(evidence, { recursive: true, mode: 0o700 })
+const privateEvidence = (name, content) => writeFileSync(join(evidence, name), content, { flag: 'wx', mode: 0o600 })
 const dbPassword = () => randomBytes(32).toString('hex')
 const fixtures = [
   { kind: 'pg', name: `dbstudio-native-pg-${runId}`, image: 'postgres:17', port: 5432,
@@ -18,86 +37,166 @@ const fixtures = [
   { kind: 'mysql', name: `dbstudio-native-mysql-${runId}`, image: 'mysql:8.0', port: 3306,
     password: dbPassword(), rootPassword: dbPassword(), user: 'fixture', database: 'fixture', created: false, attempted: false },
 ]
-function docker(args, timeout = 30000, environment = {}) {
-  try { return execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout,
-    env: { ...process.env, ...environment } }).trim() }
-  catch { throw new Error(`专用数据库夹具操作失败：${args[0]}`) }
+let cancelSignal = null
+let cleanupStarted = false
+const managedChildren = new Set()
+const manageChild = (kill) => {
+  const child = { kill, forceTimer: null, stopping: false }
+  managedChildren.add(child)
+  return child
+}
+const stopChild = (child) => {
+  child.stopping = true
+  child.kill('SIGTERM')
+  if (child.forceTimer === null) {
+    child.forceTimer = setTimeout(() => child.kill('SIGKILL'), 5000)
+  }
+}
+const unmanageChild = (child) => {
+  if (child.forceTimer !== null) {
+    clearTimeout(child.forceTimer)
+    // ChildProcess.close only tracks the leader and its stdio. A descendant may
+    // have closed inherited pipes but still occupy the detached process group.
+    if (child.stopping) child.kill('SIGKILL')
+  }
+  managedChildren.delete(child)
+}
+const signalHandlers = ['SIGINT', 'SIGTERM', 'SIGHUP'].map((signal) => {
+  const handler = () => {
+    if (cancelSignal !== null) return
+    cancelSignal = signal
+    if (!cleanupStarted) {
+      for (const child of managedChildren) stopChild(child)
+    }
+  }
+  process.on(signal, handler)
+  return [signal, handler]
+})
+const throwIfCancelled = () => {
+  if (cancelSignal !== null) throw new Error('专用数据库夹具已取消')
+}
+function killProcess(child) {
+  return (signal) => {
+    try {
+      if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, signal)
+      else child.kill(signal)
+    } catch (error) {
+      if (error.code !== 'ESRCH') child.kill(signal)
+    }
+  }
+}
+function docker(args, timeoutMs = 30000, environment = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('docker', args, {
+      cwd: root,
+      env: { ...process.env, ...environment },
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    const kill = killProcess(child)
+    const managed = manageChild(kill)
+    let timedOut = false
+    let settled = false
+    let output = ''
+    let timer
+    const finish = (error, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      unmanageChild(managed)
+      if (error) reject(new Error(`专用数据库夹具操作失败：${args[0]}`))
+      else resolve(value)
+    }
+    timer = setTimeout(() => {
+      timedOut = true
+      stopChild(managed)
+    }, timeoutMs)
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => { output += chunk })
+    child.stderr.on('data', () => {})
+    child.once('error', () => finish(new Error('docker launch failed')))
+    child.once('close', (code) => {
+      if (timedOut || code !== 0) finish(new Error('docker command failed'))
+      else finish(null, output.trim())
+    })
+  })
 }
 const pause = (ms) => new Promise((done) => setTimeout(done, ms))
+function publicStatus(suite, status, count, errorCode = null) {
+  console.log(JSON.stringify({ suite, status, count, errorCode }))
+}
 function safeLiveDiagnostics(text, expectedNames) {
   const clean = text.replace(/\u001b\[[0-9;]*m/g, '').replaceAll('\r\n', '\n')
-  // Whitelist only codes, repository Rust locations and the expected test names.
-  // No compiler snippets, panic values, arbitrary paths or connection error text.
   const compilerCodes = [...new Set([...clean.matchAll(/^error(?:\[(E\d{4})\])?:/gm)]
     .map(match => match[1] ?? 'rust-or-cargo-error'))]
-  const locations = []
-  for (const match of clean.matchAll(/^\s*(?:-->|:::)\s+([^\r\n]+\.rs):(\d+):(\d+)\s*$/gm)) {
-    const normalized = match[1].replaceAll('\\', '/')
-    const relative = normalized.startsWith(`${root.replaceAll('\\', '/')}/`)
-      ? normalized.slice(root.length + 1) : normalized
-    if (!/^crates\/dbstudio-(?:drivers|core|protocol)\/[A-Za-z0-9_./-]+\.rs$/.test(relative) ||
-        relative.split('/').some(part => part === '..' || part === '.')) continue
-    locations.push({ file: relative, line: Number(match[2]), column: Number(match[3]) })
-  }
-  const tests = expectedNames.map(name => {
-    const statuses = [...clean.matchAll(/^test ([A-Za-z0-9_:]+) \.\.\. (ok|FAILED|ignored)\s*$/gm)]
-      .filter(match => match[1] === name).map(match => match[2])
-    return { name, statuses: statuses.length ? statuses : ['not-observed'] }
+  const tests = expectedNames.map(name => ({ name,
+    executed: clean.includes(`test ${name} ... ok`) }))
+  return { compilerCodes, tests }
+}
+function runCargoCapture(args, env, timeoutMs) {
+  return new Promise((done) => {
+    const child = spawn('cargo', args, {
+      cwd: root,
+      env,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    const capture = createCargoOutputCapture()
+    let timedOut = false, settled = false
+    const managed = manageChild(killProcess(child))
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      unmanageChild(managed)
+      done({ ...result, ...capture.snapshot(), timedOut })
+    }
+    const timer = setTimeout(() => {
+      timedOut = true
+      stopChild(managed)
+    }, timeoutMs)
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => capture.append('stdout', chunk))
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk) => capture.append('stderr', chunk))
+    child.once('error', () => finish({ code: null, signal: null, launchFailed: true }))
+    child.once('close', (code, signal) => finish({ code, signal, launchFailed: false }))
   })
-  return { compilerCodes, locations: locations.slice(0, 100), tests }
 }
 async function requiredLiveTests(crate, test, expectedNames, env, timeoutMs, features = []) {
   // Bound each new suite including compilation. Capture private failure output rather
   // than forwarding a panic/connection diagnostic into public logs or artifacts.
   const started = Date.now()
-  const collected = await new Promise(done => {
-    const child = spawn('cargo', ['test', '--locked', '-p', crate, ...features, '--test', test,
-      '--', '--ignored', '--test-threads=1'],
-    { cwd: root, env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] })
-    let buffer = '', diagnostics = '', timedOut = false, forceTimer
-    const kill = signal => {
-      try {
-        if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, signal)
-        else child.kill(signal)
-      } catch (error) { if (error.code !== 'ESRCH') child.kill(signal) }
-    }
-    const timer = setTimeout(() => {
-      timedOut = true
-      kill('SIGTERM')
-      forceTimer = setTimeout(() => kill('SIGKILL'), 5000)
-    }, timeoutMs)
-    child.stdout.setEncoding('utf8')
-    child.stdout.on('data', chunk => { buffer = (buffer + chunk).slice(-65536) })
-    child.stderr.setEncoding('utf8')
-    child.stderr.on('data', chunk => { diagnostics = (diagnostics + chunk).slice(-65536) })
-    child.once('error', () => {
-      clearTimeout(timer); clearTimeout(forceTimer)
-      done({ code: null, signal: null, buffer, diagnostics, timedOut, launchFailed: true })
-    })
-    child.once('close', (code, signal) => {
-      clearTimeout(timer); clearTimeout(forceTimer)
-      done({ code, signal, buffer, diagnostics, timedOut, launchFailed: false })
-    })
-  })
+  const collected = await runCargoCapture(['test', '--locked', '-p', crate, ...features, '--test', test,
+    '--', '--ignored', '--test-threads=1'], env, timeoutMs)
+  const buffer = collected.output
+  privateEvidence(`${test}.raw.log`, `${collected.diagnostics}\n${buffer}`)
+  throwIfCancelled()
   let evidencePassed = false
-  try { assertNativeTestsExecuted(collected.buffer, expectedNames); evidencePassed = true } catch { /* Public state below retains the failure. */ }
+  try { assertNativeTestsExecuted(buffer, expectedNames); evidencePassed = true } catch { /* Public state below retains the failure. */ }
   const passed = !collected.launchFailed && !collected.timedOut && collected.code === 0 && evidencePassed
   const summary = { suite: test, status: passed ? 'passed' : 'failed', exitCode: collected.code,
     signal: ['SIGTERM', 'SIGKILL', 'SIGABRT', 'SIGSEGV'].includes(collected.signal) ? collected.signal : null,
     failure: passed ? null : collected.launchFailed ? 'launch-failed' : collected.timedOut ? 'timeout' :
       collected.code !== 0 ? 'cargo-or-test-failed' : 'required-tests-not-executed',
-    wallMs: Date.now() - started, ...safeLiveDiagnostics(`${collected.diagnostics}\n${collected.buffer}`, expectedNames) }
+    wallMs: Date.now() - started, ...safeLiveDiagnostics(`${collected.diagnostics}\n${buffer}`, expectedNames) }
   const publicDir = resolve(env.DBSTUDIO_PAGE_PERF_DIR ?? join(root, 'out', 'page-performance'))
   assert.equal(publicDir, resolve(root, 'out', 'page-performance'))
   mkdirSync(publicDir, { recursive: true })
-  writeFileSync(join(publicDir, `${test}.suite.json`), `${JSON.stringify(summary, null, 2)}\n`, { flag: 'wx' })
-  console.log(JSON.stringify(summary))
-  assert.ok(passed, `${test} 失败；见公开 suite JSON 中的失败码、测试名与编译位置`)
+  const publicSummary = { suite: test, status: passed ? 'passed' : 'failed', count: expectedNames.length,
+    errorCode: passed ? null : summary.failure }
+  throwIfCancelled()
+  writeFileSync(join(publicDir, `${test}.suite.json`), `${JSON.stringify(publicSummary, null, 2)}\n`, { flag: 'wx' })
+  if (passed) throwIfCancelled()
+  publicStatus(test, publicSummary.status, publicSummary.count, publicSummary.errorCode)
+  assert.ok(passed, `${test} 失败；见公开 suite JSON 中的失败码与测试计数`)
 }
-async function ready(fixture) {
+async function ready(fixture, siblingFailed = () => false) {
   const deadline = Date.now() + 120000
   while (Date.now() < deadline) {
-    const status = docker(['inspect', '--format', '{{if .State.Health}}{{.State.Health.Status}}{{end}}', fixture.name])
+    throwIfCancelled()
+    if (siblingFailed()) throw new Error(`${fixture.kind} 专用数据库健康检查已停止`)
+    const status = await docker(['inspect', '--format', '{{if .State.Health}}{{.State.Health.Status}}{{end}}', fixture.name])
     if (status === 'healthy') return
     if (status === 'unhealthy') throw new Error(`${fixture.kind} 专用数据库健康检查失败`)
     await pause(1000)
@@ -106,8 +205,10 @@ async function ready(fixture) {
 }
 let passed = false
 try {
-  docker(['info', '--format', '{{.ServerVersion}}'])
+  throwIfCancelled()
+  await docker(['info', '--format', '{{.ServerVersion}}'])
   for (const fixture of fixtures) {
+    throwIfCancelled()
     const values = fixture.kind === 'pg'
       ? { POSTGRES_USER: fixture.user, POSTGRES_DB: fixture.database, POSTGRES_PASSWORD: fixture.password }
       : { MYSQL_USER: fixture.user, MYSQL_DATABASE: fixture.database, MYSQL_PASSWORD: fixture.password, MYSQL_ROOT_PASSWORD: fixture.rootPassword }
@@ -117,35 +218,50 @@ try {
       ? 'PGPASSWORD="$POSTGRES_PASSWORD" psql --host=127.0.0.1 --username=fixture --dbname=fixture --no-password --tuples-only --no-align --command="SELECT 1"'
       : 'MYSQL_PWD="$MYSQL_PASSWORD" mysql --protocol=TCP --host=127.0.0.1 --user=fixture --database=fixture --ssl-mode=DISABLED --get-server-public-key --connect-timeout=2 --batch --skip-column-names --execute="SELECT 1"'
     fixture.attempted = true
-    docker(['run', '--detach', '--name', fixture.name, '--label', `io.dbstudio.native-fixture=${runId}`,
+    await docker(['run', '--detach', '--name', fixture.name, '--label', `io.dbstudio.native-fixture=${runId}`,
       '--memory', fixture.kind === 'pg' ? '512m' : '1g', '--publish', `127.0.0.1::${fixture.port}`,
       ...Object.keys(values).flatMap(name => ['--env', name]), '--health-cmd', health, '--health-interval', '2s', '--health-timeout', '2s',
       '--health-start-period', '15s', '--health-retries', '50', fixture.image], 180000, values)
     fixture.created = true
-    fixture.hostPort = docker(['inspect', '--format', `{{(index (index .NetworkSettings.Ports "${fixture.port}/tcp") 0).HostPort}}`, fixture.name])
+    throwIfCancelled()
+    fixture.hostPort = await docker(['inspect', '--format', `{{(index (index .NetworkSettings.Ports "${fixture.port}/tcp") 0).HostPort}}`, fixture.name])
     assert.match(fixture.hostPort, /^\d+$/)
-    console.log(`Native fixture ${fixture.kind}: started on a dedicated loopback port`)
   }
-  await Promise.all(fixtures.map(ready))
+  let readinessFailure = null
+  const readiness = fixtures.map(async (fixture) => {
+    try { await ready(fixture, () => readinessFailure !== null) }
+    catch (cause) {
+      readinessFailure ??= cause
+      throw cause
+    }
+  })
+  await Promise.allSettled(readiness)
+  if (readinessFailure !== null) throw readinessFailure
+  throwIfCancelled()
   const env = { ...process.env }
   for (const fixture of fixtures) {
     const prefix = fixture.kind === 'pg' ? 'DBSTUDIO_NATIVE_PG' : 'DBSTUDIO_NATIVE_MYSQL'
     env[`${prefix}_PORT`] = fixture.hostPort
     env[`${prefix}_PASSWORD`] = fixture.password
   }
-  let output = ''
-  const result = await new Promise((done, reject) => {
-    const child = spawn('cargo', ['test', '--locked', '-p', 'dbstudio-drivers', '--test', 'network_live', '--', '--ignored', '--test-threads=1'], { cwd: root, env, stdio: ['ignore', 'pipe', 'inherit'] })
-    child.stdout.setEncoding('utf8')
-    child.stdout.on('data', (chunk) => {
-      output = (output + chunk).slice(-65536)
-      process.stdout.write(chunk)
-    })
-    child.once('error', () => reject(new Error('无法启动原生数据库测试')))
-    child.once('close', (code) => done(code))
-  })
-  assert.equal(result, 0, '原生真实数据库验收失败')
-  assertNativeTestsExecuted(output, ['postgresql_native_factory_lifecycle', 'mysql_native_factory_lifecycle'])
+  throwIfCancelled()
+  const result = await runCargoCapture(
+    ['test', '--locked', '-p', 'dbstudio-drivers', '--test', 'network_live', '--', '--ignored', '--test-threads=1'],
+    env,
+    20 * 60 * 1000
+  )
+  privateEvidence('network_live.raw.log', `${result.diagnostics}\n${result.output}`)
+  throwIfCancelled()
+  if (result.code !== 0) publicStatus('network_live', 'failed', 0, 'cargo-or-test-failed')
+  assert.equal(result.code, 0, '原生真实数据库验收失败')
+  try {
+    assertNativeTestsExecuted(result.output, ['postgresql_native_factory_lifecycle', 'mysql_native_factory_lifecycle'])
+  } catch (error) {
+    publicStatus('network_live', 'failed', 0, 'required-tests-not-executed')
+    throw error
+  }
+  throwIfCancelled()
+  publicStatus('network_live', 'passed', 2)
   const pagePerformanceDir = resolve(process.env.DBSTUDIO_PAGE_PERF_DIR ?? join(root, 'out', 'page-performance'))
   assert.equal(pagePerformanceDir, resolve(root, 'out', 'page-performance'), '分页性能产物只能写入指定公开目录')
   const performanceEnv = { ...env, CARGO_BUILD_JOBS: '1', RUST_TEST_THREADS: '1',
@@ -172,7 +288,7 @@ try {
   // 用户管理类测试要读 mysql.user 与 USER_PRIVILEGES，还要能建号授权；
   // 夹具默认只给库级权限，这里显式补上所需的全局权限。
   // 口令不走命令行：它会出现在进程列表里。用环境变量传入。
-  docker(['exec', '--env', 'MYSQL_PWD', mysqlFixture.name,
+  await docker(['exec', '--env', 'MYSQL_PWD', mysqlFixture.name,
     'mysql', '--user=root', '--protocol=TCP', '--host=127.0.0.1', '--execute',
     `GRANT SELECT ON mysql.* TO '${mysqlFixture.user}'@'%';
      GRANT CREATE USER, GRANT OPTION, RELOAD, PROCESS, SUPER, CREATE, DROP ON *.* TO '${mysqlFixture.user}'@'%';
@@ -185,50 +301,43 @@ try {
     'script_execution_live', 'search_objects_live', 'session_admin_live', 'user_admin_live'
   ]
   for (const name of managementTests) {
-    const collected = await new Promise((done, reject) => {
-      const child = spawn('cargo',
-        // --nocapture 必需：否则跳过路径的 eprintln 输出不会到 stdout，
-        // 下面的"\u8df3\u8fc7"排查就永远命中不到。
-        ['test', '--locked', '-p', 'dbstudio-drivers', '--test', name, '--', '--nocapture', '--test-threads=1'],
-        { cwd: root, env: managementEnv, stdio: ['ignore', 'pipe', 'inherit'] })
-      let buffer = ''
-      child.stdout.setEncoding('utf8')
-      child.stdout.on('data', (chunk) => {
-        buffer = (buffer + chunk).slice(-65536)
-        process.stdout.write(chunk)
-      })
-      child.once('error', () => reject(new Error(`无法启动 ${name}`)))
-      child.once('close', (code) => done({ code, buffer }))
-    })
-    assert.equal(collected.code, 0, `MySQL 管理测试失败：${name}`)
-    // 必须有真实执行：至少一条 "test ... ok"，且不得出现 ignored 计数。
-    assert.match(collected.buffer, /^test [A-Za-z0-9_:]+ \.\.\. ok$/m,
-      `MySQL 管理测试未真正执行（可能因缺少环境变量被跳过）：${name}`)
-    assert.match(collected.buffer, /^test result: ok\. \d+ passed; 0 failed; 0 ignored;/m,
-      `MySQL 管理测试存在跳过或失败：${name}`)
-    // 跳过路径是在测试体内 eprintln 后 return，
-    // 统计里仍然是 passed，所以必须另外排查跳过标记。
-    assert.ok(!collected.buffer.includes('\u8df3\u8fc7'),
-      `MySQL 管理测试被跳过而不是真实执行：${name}`)
+    throwIfCancelled()
+    const collected = await runCargoCapture(
+      ['test', '--locked', '-p', 'dbstudio-drivers', '--test', name, '--', '--nocapture', '--test-threads=1'],
+      managementEnv,
+      10 * 60 * 1000
+    )
+    privateEvidence(`${name}.raw.log`, `${collected.diagnostics}\n${collected.output}`)
+    throwIfCancelled()
+    try {
+      assertManagementTestsExecuted(collected)
+    } catch (error) {
+      publicStatus(name, 'failed', 0, collected.sawSkip ? 'required-tests-not-executed' : 'cargo-or-test-failed')
+      throw error
+    }
+    throwIfCancelled()
+    publicStatus(name, 'passed', 1)
   }
+  throwIfCancelled()
   passed = true
 } finally {
-  const report = { runId, testsPassed: passed, cleanupPassed: true, passed: false, fixtures: [] }
+  cleanupStarted = true
+  const report = { runId, ...runEvidence, testsPassed: passed, cleanupPassed: true, cancelled: cancelSignal !== null, signal: cancelSignal, passed: false, fixtures: [] }
   for (const fixture of fixtures.filter((item) => item.attempted)) {
     let stopped = false
     let found = false
     // A timed-out Docker CLI may already have created its container. Inspect every attempt.
     try {
-      const id = docker(['ps', '--all', '--quiet', '--no-trunc', '--filter', `name=^/${fixture.name}$`,
+      const id = await docker(['ps', '--all', '--quiet', '--no-trunc', '--filter', `name=^/${fixture.name}$`,
         '--filter', `label=io.dbstudio.native-fixture=${runId}`])
       if (id) {
         assert.match(id, /^[a-f0-9]{64}$/)
-        const label = docker(['inspect', '--format', '{{index .Config.Labels "io.dbstudio.native-fixture"}}', id])
+        const label = await docker(['inspect', '--format', '{{index .Config.Labels "io.dbstudio.native-fixture"}}', id])
         assert.equal(label, runId)
         found = true
         // Stop the immutable, verified ID; never a name that could be replaced after inspection.
-        docker(['stop', '--time', '15', id], 30000)
-        assert.equal(docker(['inspect', '--format', '{{.State.Running}}', id]), 'false')
+        await docker(['stop', '--time', '15', id], 30000)
+        assert.equal(await docker(['inspect', '--format', '{{.State.Running}}', id]), 'false')
       } else {
         assert.equal(fixture.created, false, 'a confirmed fixture must remain inspectable')
       }
@@ -239,8 +348,18 @@ try {
     }
     report.fixtures.push({ kind: fixture.kind, image: fixture.image, container: fixture.name, found, stopped })
   }
-  report.passed = report.testsPassed && report.cleanupPassed
-  writeFileSync(join(evidence, 'report.json'), `${JSON.stringify(report, null, 2)}\n`, { flag: 'wx', mode: 0o600 })
-  if (!report.cleanupPassed) process.exitCode = 1
+  report.cancelled = cancelSignal !== null
+  report.signal = cancelSignal
+  report.passed = report.testsPassed && report.cleanupPassed && !report.cancelled
+  try {
+    writeFileSync(join(evidence, 'report.json'), `${JSON.stringify(report, null, 2)}\n`, { flag: 'wx', mode: 0o600 })
+  } catch {
+    report.passed = false
+    report.cleanupPassed = false
+    process.exitCode = 1
+    console.error('Native fixture report write failed; private evidence is incomplete')
+  }
+  if (!report.cleanupPassed || cancelSignal !== null) process.exitCode = 1
+  for (const [signal, handler] of signalHandlers) process.removeListener(signal, handler)
   // Keep the fixture report and stopped containers; user rules forbid deletion.
 }

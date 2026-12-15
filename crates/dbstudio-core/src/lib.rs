@@ -15,13 +15,41 @@ pub use secret_store::MemorySecretStore;
 use dbstudio_protocol::{ConnectionConfig, Driver, SecretMap};
 use serde_json::{json, Value};
 use session::{lock, stale, Session};
-use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+
+/// Native SQL file read boundary. The desktop shell owns the picker; the core
+/// owns validation so every native entry enforces the same limits and encoding.
+const MAX_SQL_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn read_sql_file(path: &Path) -> Result<Value, AppError> {
+    if !path.is_absolute() {
+        return Err(AppError::invalid("SQL 文件路径必须是绝对路径"));
+    }
+    if path.extension().and_then(|ext| ext.to_str()).is_none_or(|ext| !ext.eq_ignore_ascii_case("sql")) {
+        return Err(AppError::invalid("只允许选择 .sql 文件"));
+    }
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|_| AppError::new("file-io", "无法读取所选 SQL 文件"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(AppError::invalid("所选路径不是普通文件"));
+    }
+    if metadata.len() > MAX_SQL_FILE_BYTES {
+        return Err(AppError::invalid("SQL 文件超过16MiB上限"));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|_| AppError::new("file-io", "无法读取所选 SQL 文件"))?;
+    let content = std::str::from_utf8(&bytes)
+        .map_err(|_| AppError::invalid("SQL 文件必须是有效的 UTF-8 文本"))?;
+    let path = path.to_str().ok_or_else(|| AppError::invalid("SQL 文件路径无法编码"))?;
+    Ok(json!({"path": path, "content": content}))
+}
 use storage::{Library, SavedConnection};
 use uuid::Uuid;
 
 pub use dbstudio_protocol::DriverError as AppError;
 
 /// Production shells inject their OS credential store. Keys are opaque core-owned IDs.
+/// Production `remove` implementations treat absent keys as successful so journal retries are idempotent.
 pub trait SecretStore: Send + Sync {
     fn get(&self, key: &str) -> Result<Option<SecretMap>, AppError>;
     fn set(&self, key: &str, secret: &SecretMap) -> Result<(), AppError>;
@@ -35,6 +63,8 @@ struct State {
     gates: HashMap<String, Arc<Mutex<()>>>,
     cursors: HashMap<String, Cursor>,
     temporary_secrets: HashMap<String, SecretMap>,
+    pending_secret_cleanup_keys: Vec<String>,
+    reserved_secret_keys: HashSet<String>,
     library: Library,
     migration: Value,
     closed: bool,
@@ -83,6 +113,9 @@ pub(crate) fn safe_error(error: AppError) -> AppError {
         "invalid-argument" => ("invalid-argument", "数据库操作参数无效"),
         "not-found" => ("not-found", "数据库对象或会话不存在"),
         "conflict" => ("conflict", "数据库操作与当前状态冲突"),
+        "metadata-incomplete" => ("metadata-incomplete", "数据库元数据不完整，已拒绝可能不安全的写操作；请刷新后重试"),
+        "permission-denied" => ("permission-denied", "数据库权限不足，无法完成此操作"),
+        "secret-cleanup-pending" => ("secret-cleanup-pending", "凭据清理尚未完成，请稍后重试"),
         "commit-outcome-unknown" | "commit_outcome_unknown" => ("commit-outcome-unknown", "事务提交结果未知，请重新连接后核对数据库"),
         _ => ("driver-failed", "数据库操作失败，请检查连接或查询配置"),
     };
@@ -119,9 +152,25 @@ impl Application {
         let (library, history_imported, saved_imported) = storage::load_library(&base_dir, legacy_dir.as_deref())?;
         migration["legacySqlHistoryImported"] = json!(history_imported);
         migration["legacySavedSqlImported"] = json!(saved_imported);
+        let cleanup_keys = storage::load_credential_cleanup_keys(&base_dir)?;
+        if cleanup_keys.iter().any(|key| connections.iter().any(|connection| {
+            connection.secret_key.as_str() == key.as_str() || connection.cleanup_pending_key.as_deref() == Some(key.as_str())
+        })) {
+            return Err(storage::storage_error());
+        }
+        let mut pending_secret_cleanup_keys = Vec::new();
+        for key in &cleanup_keys {
+            if secrets.remove(key).is_err() { pending_secret_cleanup_keys.push(key.clone()); }
+        }
+        if pending_secret_cleanup_keys != cleanup_keys {
+            // Do not open the core with stale journal keys still on disk: a newly
+            // allocated key must never be removed by a later retry of an old marker.
+            storage::save_credential_cleanup_keys(&base_dir, &pending_secret_cleanup_keys)?;
+        }
         Ok(Self { base_dir, secrets, factory, tasks: data_tasks::TaskRegistry::default(), state: Arc::new(Mutex::new(State {
             connections, migration, library, sessions: HashMap::new(), gates: HashMap::new(),
-            cursors: HashMap::new(), temporary_secrets: HashMap::new(), closed: false,
+            cursors: HashMap::new(), temporary_secrets: HashMap::new(), pending_secret_cleanup_keys,
+            reserved_secret_keys: HashSet::new(), closed: false,
         })) })
     }
     /// Shared preflight for native save dialogs. This method never writes or reserves a file.
@@ -152,11 +201,16 @@ impl Application {
         match method {
             "listDialects" => Ok(dbstudio_drivers::dialects()),
             "migrationStatus" => {
+                self.retry_pending_secret_cleanups()?;
                 let state = lock(&self.state)?;
                 let mut status = state.migration.clone();
                 let requires_reentry = state.connections.iter().any(|item| item.legacy_secret_requires_reentry);
                 status["legacySecretsRequireReentry"] = json!(requires_reentry);
-                status["warnings"] = if requires_reentry { json!(["旧版Electron密文无法由原生核心解密，请重新录入凭据；旧文件已保留"]) } else { json!([]) };
+                status["pendingCredentialCleanupCount"] = json!(state.pending_secret_cleanup_keys.len());
+                let mut warnings = Vec::new();
+                if requires_reentry { warnings.push("旧版Electron密文无法由原生核心解密，请重新录入凭据；旧文件已保留"); }
+                if !state.pending_secret_cleanup_keys.is_empty() { warnings.push("部分暂存凭据尚未清理；应用下次启动会自动重试"); }
+                status["warnings"] = json!(warnings);
                 Ok(status)
             },
             "listChildren" => self.list_children(args.first()),

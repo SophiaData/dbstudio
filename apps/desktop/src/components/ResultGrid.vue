@@ -313,6 +313,22 @@ function closeLoadedExport() { loadedExport.value = false }
 const writable = computed(() => props.workbench.canEdit(props.tab))
 const locked = computed(() => props.tab.busy || props.workbench.executing.value || props.workbench.locks.has(props.tab.connectionId))
 const pagingLocked = computed(() => locked.value || props.workbench.pendingEditors.has(props.tab.id))
+const pageJump = ref('1')
+const currentPageNumber = computed(() => Math.floor((props.tab.page?.offset ?? 0) / (props.tab.pageSize ?? 200)) + 1)
+watch(currentPageNumber, (value) => { pageJump.value = String(value) }, { immediate: true })
+async function jumpToPage() {
+  const raw = pageJump.value.trim()
+  if (!/^\d+$/.test(raw)) {
+    props.workbench.setStatus('页码必须是大于等于 1 的整数', true)
+    return
+  }
+  const pageNumber = Number(raw)
+  if (!Number.isSafeInteger(pageNumber) || pageNumber < 1) {
+    props.workbench.setStatus('页码超出可跳转范围', true)
+    return
+  }
+  await props.workbench.attempt(() => props.workbench.jumpToPage(props.tab, pageNumber))
+}
 async function choosePageSize(event: Event) {
   const input = event.target as HTMLSelectElement
   const size = Number(input.value)
@@ -479,7 +495,7 @@ defineExpose({ readCell, buildCopyText, copyCell, copyMarkedRows, countRows, ope
       <button :disabled="locked || tab.invalidated || !tab.page" title="导出当前页全部结果列，包括隐藏列，使用原始列顺序" @click="openLoadedExport">导出当前页…</button>
       <button v-if="tab.table?.kind === 'table'" :disabled="pagingLocked || tab.invalidated" @click="countRows">{{ countTask?.running ? '统计中…' : rowCount !== null ? `COUNT: ${rowCount}` : 'COUNT' }}</button>
       <button v-if="countTask?.running" :disabled="!canCancelCount || countTask.settled || countTask.cancelling || countTask.cancelRequested" :title="canCancelCount ? '取消当前对象的统计' : '当前驱动不支持取消统计'" @click="workbench.cancelRowCount(tab)">取消统计</button>
-      <span class="spacer" /><span class="transaction-state">{{ workbench.transactions[tab.connectionId]?.active ? `未提交 · ${workbench.transactions[tab.connectionId]?.pendingAffected ?? 0} 行` : '无活动事务' }}</span>
+      <span class="spacer" /><span class="transaction-state">{{ workbench.transactions[tab.connectionId]?.active ? workbench.transactions[tab.connectionId]?.pendingKnown === false ? '未提交 · 数量未知' : `未提交 · ${workbench.transactions[tab.connectionId]?.pendingAffected ?? 0} 行` : '无活动事务' }}</span>
       <button :disabled="locked || tab.invalidated" @click="workbench.attempt(() => workbench.settleTransaction(tab.connectionId, true))">提交</button>
       <button :disabled="locked || tab.invalidated" @click="workbench.attempt(() => workbench.settleTransaction(tab.connectionId, false))">回滚</button>
     </div>
@@ -544,7 +560,9 @@ defineExpose({ readCell, buildCopyText, copyCell, copyMarkedRows, countRows, ope
     <div v-else class="command-result" :class="{ 'is-error': tab.invalidated }">{{ tab.message || (tab.busy ? '正在执行…' : '没有结果') }}</div>
     <div v-if="tab.page" class="page-bar"><span v-if="!tab.page.rows.length" role="status">结果为空</span><span>{{ tab.page.offset + (tab.page.returned ? 1 : 0) }}–{{ tab.page.offset + tab.page.returned }} 行 · {{ Math.round(tab.result?.elapsedMs ?? 0) }} ms{{ writable ? ' · 双击单元格编辑' : ' · 只读' }}<template v-if="canPaste"> · 选中单元格后可粘贴</template></span><span class="spacer" />
       <label :for="`page-size-${tab.id}`">每页行数</label><select :id="`page-size-${tab.id}`" :value="tab.pageSize ?? 200" :disabled="pagingLocked || !tab.result?.cursorId || tab.invalidated" @change="choosePageSize"><option v-for="size in RESULT_PAGE_SIZES" :key="size" :value="size">{{ size.toLocaleString() }}</option></select>
-      <button :disabled="pagingLocked || !tab.page.offset || !tab.result?.cursorId || tab.invalidated" @click="workbench.attempt(() => workbench.pageTab(tab, -1))">上一页</button><button :disabled="pagingLocked || !tab.page.hasMore || !tab.result?.cursorId || tab.invalidated" @click="workbench.attempt(() => workbench.pageTab(tab, 1))">下一页</button></div>
+      <form class="page-jump" :aria-label="`跳转到结果页，当前第 ${currentPageNumber} 页`" @submit.prevent="jumpToPage"><label :for="`page-number-${tab.id}`">页码</label><input :id="`page-number-${tab.id}`" v-model="pageJump" type="text" inputmode="numeric" pattern="[0-9]+" size="4" :disabled="pagingLocked || !tab.result?.cursorId || tab.invalidated" aria-label="结果页码" /><button type="submit" :disabled="pagingLocked || !tab.result?.cursorId || tab.invalidated">跳转</button></form>
+      <span class="page-indicator" role="status" :aria-label="`当前第 ${currentPageNumber} 页`">第 {{ currentPageNumber }} 页</span>
+      <button :disabled="pagingLocked || !tab.page.offset || !tab.result?.cursorId || tab.invalidated" aria-label="上一页" @click="workbench.attempt(() => workbench.pageTab(tab, -1))">上一页</button><button :disabled="pagingLocked || !tab.page.hasMore || !tab.result?.cursorId || tab.invalidated" aria-label="下一页" @click="workbench.attempt(() => workbench.pageTab(tab, 1))">下一页</button></div>
     <div v-if="editing" class="modal-backdrop" @keydown.esc="editing = null"><section class="modal" role="dialog" aria-modal="true" aria-label="编辑单元格"><h2>编辑 {{ tab.page?.columns[editing.column]?.name }}</h2><form @submit.prevent="saveCell"><textarea v-model="editing.raw" :disabled="editing.isNull" rows="5" aria-label="单元格值" autofocus /><label class="checkbox"><input v-model="editing.isNull" type="checkbox" />NULL</label><p v-if="error" class="is-error">{{ error }}</p><div class="modal-actions"><button type="button" @click="editing = null">取消</button><button type="submit" class="primary">保存到本地修改</button></div></form></section></div>
     <div v-if="insertOpen" class="modal-backdrop"><section class="modal insert-dialog" role="dialog" aria-modal="true" aria-label="新增行"><h2>新增行</h2><p class="muted">未勾选的列由数据库默认值填充；插入后需要提交事务。</p><form @submit.prevent="submitInsert"><div v-for="column in insertColumns" :key="column.name" class="insert-field"><label class="checkbox"><input type="checkbox" :checked="insertInclude.has(column.name)" @change="insertInclude.has(column.name) ? insertInclude.delete(column.name) : insertInclude.add(column.name)" />{{ column.name }}{{ column.requiredOnInsert ? ' *' : '' }}</label><input v-model="insertValues[column.name]" :disabled="!insertInclude.has(column.name) || insertNulls.has(column.name)" :aria-label="column.name" :placeholder="column.defaultValue ?? column.typeName" /><label class="checkbox"><input type="checkbox" :disabled="!insertInclude.has(column.name) || !column.nullable" :checked="insertNulls.has(column.name)" @change="insertNulls.has(column.name) ? insertNulls.delete(column.name) : insertNulls.add(column.name)" />NULL</label></div><p v-if="error" class="is-error">{{ error }}</p><div class="modal-actions"><button type="button" @click="insertOpen = false">取消</button><button class="primary" type="submit">插入</button></div></form></section></div>
     <CellViewer v-if="viewer" :value="viewer.value" :title="viewer.title" @close="viewer = null" />
@@ -567,6 +585,9 @@ defineExpose({ readCell, buildCopyText, copyCell, copyMarkedRows, countRows, ope
 .result-data-table td.is-cell-in-range { background-image:linear-gradient(#5289d433, #5289d433); }
 .result-data-table td.is-page-match { text-decoration:underline; text-decoration-color:#e8ba66; text-underline-offset:3px; }
 .page-bar { flex-wrap:wrap; }
+.page-jump { display:inline-flex; align-items:center; gap:4px; margin:0; }
+.page-jump input { width:5em; }
+.page-indicator { white-space:nowrap; }
 .result-data-table td[data-column-index] { user-select:none; }
 .column-hint { margin:0; padding:3px 8px; border-bottom:1px solid var(--border); }
 .result-data-table .column-sort,.result-data-table th small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding-right:8px; }

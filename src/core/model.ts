@@ -342,6 +342,25 @@ export interface TableDescription {
    * 而不是等到用户改了单元格才报错。
    */
   readonly hasUniqueKey: boolean
+  /**
+   * 能可靠定位一行的列，按数据库唯一键中的列顺序排列。
+   *
+   * `undefined` 表示驱动未提供独立的行标识字段，调用方应回退到
+   * `primaryKeyOrdinal`；空数组表示驱动已确认没有可用行标识。主键优先，
+   * 但没有主键时也可以是满足安全条件的非空 UNIQUE 键。
+   */
+  readonly rowIdentifierColumns?: readonly string[]
+  /** 驱动是否完整读取了本表的全部结构元数据；可选展示元数据失败时为 incomplete。 */
+  readonly metadataStatus?: 'complete' | 'incomplete'
+  /**
+   * 是否完整读取了生成 UPDATE/DELETE 所需的元数据；incomplete 时禁止写计划。
+   * 未提供时由兼容调用方回退到 `metadataStatus`。
+   */
+  readonly writeMetadataStatus?: 'complete' | 'incomplete'
+  readonly metadataErrors?: Readonly<{
+    readonly missingSections?: readonly string[]
+    readonly failures?: readonly Readonly<{ readonly section: string; readonly code: string; readonly message: string }>[]
+  }>
   /** 唯一约束（表结构的一部分），与索引分开表达。 */
   readonly uniqueConstraints?: readonly UniqueConstraintDescription[]
   /** 外键约束。ER 图的关系线就来自这里。 */

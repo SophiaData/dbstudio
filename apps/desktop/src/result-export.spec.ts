@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 
-import { complete, textValue } from './result-export'
+import { complete, renderLoaded, textValue } from './result-export'
 
 describe('截断值保护', () => {
   // 页面只持有前若干字符，导出或复制会静默写出残缺数据。
@@ -23,10 +23,23 @@ describe('截断值保护', () => {
   })
 })
 
-describe('单元格转文本', () => {
+describe('当前页 CSV 导出', () => {
+  test('用 NULL 标记、引号区分 NULL、空字符串和同名文本', () => {
+    const tab = { table: null, connectionId: 'c1' } as never
+    const workbench = { connections: { value: [] } } as never
+    const content = renderLoaded('csv', [{ name: 'value', type: 'text' }], [
+      [{ kind: 'null' }],
+      [{ kind: 'text', text: '' }],
+      [{ kind: 'text', text: '\\N' }]
+    ], tab, workbench)
+    expect(content).toBe('\uFEFFvalue\r\n\\N\r\n""\r\n"\\N"\r\n')
+  })
+})
+
+describe('值转文本', () => {
   test('NULL 返回 null 而不是空串', () => {
     expect(textValue({ kind: 'null' })).toBeNull()
-    // 空串是真实的空文本值，两者不能合并。
+    // 空串是真实空文本值，两者不能合并。
     expect(textValue({ kind: 'text', text: '' })).toBe('')
   })
 

@@ -136,32 +136,19 @@ DBeaver 的表分区管理（#2627）和"修改已有索引"（#9329）都是长
 
 ## 执行 SQL 文件
 
-工具栏的「打开 SQL 文件」可以选一个 `.sql` 文件并送入编辑器执行。
+工具栏的「打开 SQL 文件」可以选一个 `.sql` 文件并载入编辑器；应用不会自动执行，需由你审阅后显式点击执行。
 
 - 只接受 `.sql` 后缀，上限 16 MiB
 - 必须由你在系统文件对话框里亲手选择——应用不会读任意路径
-- 拆分、参数绑定、逐条执行、错误处理与手输脚本完全一致
+- 载入后沿用编辑器的方言解析和显式执行流程
 
 ---
 
 ## 相关的验证方式
 
-真库验收需要一台可达的 MySQL 8，设置以下环境变量后运行：
+所有测试、真库 fixture、桌面验收只通过 GitHub Actions 执行；不得在本地运行测试、构建或 Docker。
+需要手动复验时，在 GitHub Actions 中运行 `native-verify` workflow 并选择 `scope: databases`。测试使用工作流创建的合成数据库，不需要配置个人数据库地址或凭据。
 
-```
-PARTITION_TEST_HOST=127.0.0.1
-PARTITION_TEST_PORT=13306
-PARTITION_TEST_DATABASE=testdb
-PARTITION_TEST_USER=<测试账号>
-PARTITION_TEST_PASSWORD=<测试口令>
-```
-
-```
-cargo test -p dbstudio-drivers
-cargo test -p dbstudio-core --test native_mysql_management_live
-node apps/desktop/tests/audit-ui-regressions.mjs
-```
-
-未设置 `PARTITION_TEST_HOST` 时真库用例会显式跳过，不会静默通过。
+只有 run artifact 中的状态 `passed` 可作为通过证据；`blocked`、`failed`、`not-run`、`skipped` 均不表示通过。
 
 各项能力与 dbx / DBeaver 的覆盖对照、以及界面实测记录见 [MySQL 能力矩阵](../support/mysql-capability-matrix.md)。

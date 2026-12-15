@@ -23,7 +23,7 @@ fn native_smoke_root_allowed(root: Option<&std::ffi::OsStr>) -> bool {
     root.is_some()
 }
 
-use dbstudio_core::{AppError, Application, SecretStore};
+use dbstudio_core::{read_sql_file, AppError, Application, SecretStore};
 use serde_json::Value;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use tauri::{Emitter, Manager};
@@ -51,7 +51,7 @@ const CORE_METHODS: &[&str] = &[
     "createTable", "dropTable", "createView", "dropView", "renameTable", "cancelQuery",
     "updateConnection", "listSqlLibrary", "recordSqlHistory", "saveSql", "removeSavedSql",
     "clearSqlHistory", "migrationStatus", "startTransfer", "getTransferProgress", "cancelTransfer", "waitTransfer",
-    "previewImport", "startImport", "getImportProgress", "cancelImport", "waitImport",
+    "previewImport", "startImport", "getImportProgress", "cancelImport", "waitImport", "chooseSqlFile",
     // MySQL 分区管理与会话/事件/用户读取。
     // 这份名单是桌面的显式边界：不在这里的方法界面调不到。
     "partitionTable", "listSessions", "killSession", "listEvents", "listUsers", "indexTable", "createDatabase", "objectSource", "searchObjects", "lineageEvidence",
@@ -240,6 +240,21 @@ async fn backend_call(
                 None => Ok(Value::Null),
                 Some(path) => path.into_path().map(|path| Value::String(path.to_string_lossy().into_owned()))
                     .map_err(|_| AppError::invalid("所选文件不是本地文件")),
+            }
+        }).await.map_err(|_| internal_error())?;
+    }
+    if method == "chooseSqlFile" {
+        if !args.is_empty() { return Err(AppError::invalid("文件选择不接受路径参数")); }
+        return tauri::async_runtime::spawn_blocking(move || {
+            let selected = app.dialog().file().set_parent(&window)
+                .set_title("选择 SQL 文件").add_filter("SQL 文件", &["sql"])
+                .blocking_pick_file();
+            match selected {
+                None => Ok(Value::Null),
+                Some(path) => {
+                    let path = path.into_path().map_err(|_| AppError::invalid("所选文件不是本地文件"))?;
+                    read_sql_file(&path)
+                }
             }
         }).await.map_err(|_| internal_error())?;
     }

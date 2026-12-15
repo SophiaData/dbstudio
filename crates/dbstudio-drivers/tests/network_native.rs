@@ -51,13 +51,42 @@ fn truncated_grid_values_cannot_be_written_back(){
     assert_eq!(n::blob_cell(&[1;300],false)["truncated"],true);
 }
 #[test]
+fn mysql_dialect_rules_declare_default_backslash_mode(){
+    let dialects=dbstudio_drivers::dialects();
+    let mysql=dialects.as_array().unwrap().iter().find(|item|item["id"]=="mysql").unwrap();
+    assert_eq!(mysql["scriptRules"]["supportsBackslashEscapes"],json!(true));
+}
+#[test]
 fn tls_modes_are_explicit_and_ssh_requires_pin_before_network(){
-    let pg=config("postgresql",json!({}));assert!(matches!(tls::mode(&pg,true).unwrap(),tls::TlsMode::Prefer));
+    let pg=config("postgresql",json!({}));assert!(matches!(tls::mode(&pg,true).unwrap(),tls::TlsMode::Require));
     let my=config("mysql",json!({}));assert!(matches!(tls::mode(&my,false).unwrap(),tls::TlsMode::Disable));
+    let prefer=tls::mode(&config("postgresql",json!({"sslmode":"prefer"})),true).unwrap_err();
+    assert_eq!(prefer.code,"unsupported");assert!(prefer.message.contains("明文"));
     assert!(tls::mode(&config("postgresql",json!({"sslmode":"allow"})),true).is_err());
+    assert!(tls::connector(&config("postgresql",json!({})),tls::TlsMode::VerifyFull).is_err());
     let ssh=config("postgresql",json!({"sshHost":"synthetic.invalid"}));
     let error=tunnel::open(&ssh,&SecretMap::new(),"db.fixture.invalid",5432).err().unwrap();
     assert_eq!(error.code,"ssh_host_key_required");assert!(!error.message.contains("synthetic.invalid"));
+}
+#[test]
+fn ssh_configuration_errors_are_rejected_before_network_access(){
+    // A loopback endpoint avoids external network traffic; if validation slips below
+    // connect_timeout, the error changes from invalid-argument to connection_failed.
+    let options=json!({"sshHost":"127.0.0.1","sshPort":1,"sshHostKeySha256":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"});
+    let missing_user=config("postgresql",options);
+    let error=tunnel::open(&missing_user,&SecretMap::new(),"db.fixture.invalid",5432).err().unwrap();
+    assert_eq!(error.code,"invalid-argument");assert!(error.message.contains("SSH用户名"));
+
+    let missing_credentials=config("postgresql",json!({"sshHost":"127.0.0.1","sshPort":1,"sshHostKeySha256":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","sshUser":"fixture"}));
+    let error=tunnel::open(&missing_credentials,&SecretMap::new(),"db.fixture.invalid",5432).err().unwrap();
+    assert_eq!(error.code,"invalid-argument");assert!(error.message.contains("SSH凭据"));
+
+    // A directory is guaranteed not to be a usable private-key file and keeps
+    // this preflight regression independent of temporary-file cleanup.
+    let directory_as_key=std::env::temp_dir().to_string_lossy().into_owned();
+    let invalid_key=config("postgresql",json!({"sshHost":"127.0.0.1","sshPort":1,"sshHostKeySha256":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","sshUser":"fixture","sshPrivateKey":directory_as_key}));
+    let error=tunnel::open(&invalid_key,&SecretMap::new(),"db.fixture.invalid",5432).err().unwrap();
+    assert_eq!(error.code,"invalid-argument");assert!(error.message.contains("私钥路径"));
 }
 #[test]
 fn native_ddl_quotes_names_and_rejects_type_default_injection(){
@@ -86,4 +115,10 @@ fn validation_fails_before_native_database_connection(){
     assert_eq!(dbstudio_drivers::postgresql::connect(&pg,&SecretMap::new()).err().unwrap().code,"invalid-argument");
     let my=config("mysql",json!({"port":0}));
     assert_eq!(dbstudio_drivers::mysql::connect(&my,&SecretMap::new()).err().unwrap().code,"invalid-argument");
+    // An invalid database-user value must be rejected before an SSH tunnel is opened.
+    // The otherwise-valid loopback SSH settings make a regression reach TCP instead.
+    let my_invalid_user=config("mysql",json!({"database":"fixture","user":[],"sshHost":"127.0.0.1","sshPort":1,"sshHostKeySha256":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","sshUser":"fixture"}));
+    let mut ssh_secrets=SecretMap::new();ssh_secrets.insert("sshPassword".into(),json!("synthetic"));
+    let error=dbstudio_drivers::mysql::connect(&my_invalid_user,&ssh_secrets).err().unwrap();
+    assert_eq!(error.code,"invalid-argument");assert!(error.message.contains("user"));
 }

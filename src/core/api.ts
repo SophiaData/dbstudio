@@ -62,17 +62,18 @@ export interface ConnectionSummary {
    * 密码（凭据）是否已安全保存。
    *
    * 为什么单独一个字段：`persisted === true` 表示**配置**存下了，
-   * 但密码是另一条通道（走 OS 级加密）。当系统不支持安全存储
-   * （`safeStorage.isEncryptionAvailable() === false`，常见于 Linux 无 keyring）
-   * 时，我们**拒绝保存密码**而不是退化成明文。
+   * 但密码是另一条通道（走 OS SecretStore）。当系统凭据库不可用或写入失败时，
+   * native core 将连接标记为 `memory-only`，不会把密码退化成明文或写入配置文件。
    *
-   * 于是出现一种必须让用户看见的状态：配置存了、密码没存。
+   * 于是出现一种必须让用户看见的状态：当前进程可用，但重启后连接不会恢复。
    * 若不给这个字段，用户重启后连接会失败，且完全不知道为什么——
    * 这类"看起来成功、实际少了关键部分"的体验比直接报错更糟。
    *
    * `null` 表示该连接本就不需要密码（例如 SQLite 文件库）。
    */
   readonly secretStored: boolean | null
+  readonly credentialState?: 'persisted' | 'memory-only' | 'cleanup-pending'
+  readonly warnings?: readonly string[]
   /**
    * 该连接的配置参数（**不含密码**）。
    *
@@ -183,8 +184,9 @@ export interface DbStudioApi {
   /**
    * 应用一批行更新。**不会自动提交**，必须显式 `commitTransaction`。
    *
-   * `tableNodeId` 是表节点 id（携带连接归属），`updates` 里用**主键值**定位行。
-   * 无唯一键的表会被拒绝——这条规则在 adapter 侧强制，不依赖 UI 自觉。
+   * `tableNodeId` 是表节点 id（携带连接归属），`updates` 里用**可靠唯一行标识值**定位行。
+   * 主键优先；没有主键时，驱动可以使用满足安全条件的非空 UNIQUE 键。
+   * 无可靠唯一键的表会被拒绝——这条规则在 adapter 侧强制，不依赖 UI 自觉。
    */
   applyEdits(tableNodeId: string, updates: readonly RowUpdate[]): Promise<EditApplyResult>
 
@@ -215,7 +217,7 @@ export interface DbStudioApi {
    * 插入一行（**不自动提交**，需显式 commit）。
    *
    * `tableNodeId` 是表节点 id；`values` 是「列名 → 值」。
-   * 返回 `keyValues`（新行的主键值），让 UI 能立刻定位这一行。
+   * 返回 `keyValues`（新行的主键值；驱动未能回填时可以为空），让 UI 能立刻定位这一行。
    */
   insertRow(
     tableNodeId: string,
@@ -223,7 +225,7 @@ export interface DbStudioApi {
   ): Promise<{ affected: number; keyValues: Record<string, CellValue> }>
 
   /**
-   * 按主键批量删除行（**不自动提交**）。
+   * 按可靠唯一行标识批量删除行（**不自动提交**）。
    *
    * `keys` 每个元素定位一行。空数组会被拒绝——空 WHERE 的 DELETE 会清空整表。
    */
@@ -426,7 +428,7 @@ export interface DbStudioApi {
    */
   chooseImportFile(): Promise<string | null>
 
-  /** 选择 .sql 文件并读回内容；只接受 .sql 后缀。 */
+  /** 选择 .sql 文件并读回内容；只接受 .sql 后缀。仅打开文件，不自动执行。 */
   chooseSqlFile(): Promise<{ path: string; content: string } | null>
 }
 

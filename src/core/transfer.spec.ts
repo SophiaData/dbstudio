@@ -115,6 +115,11 @@ describe('CSV 字段转义', () => {
     expect(csvEscapeField('a\nb')).toBe('"a\nb"')
     expect(csvEscapeField('a\rb')).toBe('"a\rb"')
   })
+
+  test('空字段与 NULL 标记可强制加引号以保留 CSV 语义', () => {
+    expect(csvEscapeField('', true)).toBe('""')
+    expect(csvEscapeField('\\N', true)).toBe('"\\N"')
+  })
 })
 
 describe('截断检测', () => {

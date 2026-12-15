@@ -9,9 +9,21 @@ pub fn option(config: &ConnectionConfig, key: &str, fallback: &str) -> String {
         Value::String(s) => Some(s.clone()), Value::Number(n) => Some(n.to_string()), _ => None
     }).unwrap_or_else(|| fallback.into())
 }
+pub fn option_checked(config: &ConnectionConfig, key: &str, fallback: &str) -> DriverResult<String> {
+    match config.options.get(key) {
+        None => Ok(fallback.into()),
+        Some(Value::String(value)) => Ok(value.clone()),
+        Some(Value::Number(value)) => Ok(value.to_string()),
+        Some(_) => Err(DriverError::invalid(format!("连接参数 {key} 类型无效"))),
+    }
+}
 pub fn port(config: &ConnectionConfig, key: &str, fallback: u16) -> DriverResult<u16> {
-    let value = option(config, key, &fallback.to_string()).parse::<u16>()
-        .map_err(|_| DriverError::invalid("端口必须是1到65535的整数"))?;
+    let value = match config.options.get(key) {
+        None => fallback,
+        Some(Value::String(text)) => text.parse::<u16>().map_err(|_| DriverError::invalid("端口必须是1到65535的整数"))?,
+        Some(Value::Number(number)) => number.as_u64().and_then(|value| u16::try_from(value).ok()).ok_or_else(|| DriverError::invalid("端口必须是1到65535的整数"))?,
+        Some(_) => return Err(DriverError::invalid("端口必须是1到65535的整数")),
+    };
     if value == 0 { return Err(DriverError::invalid("端口必须是1到65535的整数")); }
     Ok(value)
 }
